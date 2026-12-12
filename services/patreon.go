@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-pg/pg/v10"
+	"github.com/go-pg/pg/v10/orm"
 	"github.com/pkg/errors"
 	uuid "github.com/satori/go.uuid"
 	log "github.com/sirupsen/logrus"
@@ -83,6 +84,12 @@ type Patreon struct {
 	refreshMu      sync.Mutex
 	refreshRunning bool
 	refreshWaiters []chan struct{}
+
+	// syncMu lets one per-patron update per pod wait on the database lock:
+	// the rest wait here, holding no pooled connection, while the full
+	// rebuild (15-35 s) holds the lock. Otherwise a burst of events would
+	// take the whole pool, which the handlers share.
+	syncMu sync.Mutex
 }
 
 func NewPatreon(c *cli.Context, db *cs.PG, nats *cs.NATS) *Patreon {
@@ -171,19 +178,20 @@ func (s *Patreon) updateAndPublish(id uuid.UUID, p mp.Payload, event string) {
 		s.scheduleRefreshAndPublish(p, event)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s.refreshTimeout)
-	table, err := memberIsTable(ctx, db)
-	if err != nil || !table {
-		cancel()
-		if err != nil {
-			log.WithError(err).Warn("failed to tell what patreon.member is, refreshing it as the materialized view")
-		}
-		s.scheduleRefreshAndPublish(p, event)
-		return
-	}
 	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), s.refreshTimeout)
 		defer cancel()
+		table, err := memberIsTable(ctx, db)
+		if err != nil || !table {
+			if err != nil {
+				log.WithError(err).Warn("failed to tell what patreon.member is, refreshing it as a whole")
+			}
+			s.scheduleRefreshAndPublish(p, event)
+			return
+		}
+		s.syncMu.Lock()
 		uid, err := syncPatron(ctx, db, id)
+		s.syncMu.Unlock()
 		if err != nil {
 			// The next full rebuild (refresh-members, every 10 min) repairs the row.
 			log.WithError(err).WithField("message_id", id).Error("failed to update patreon.member for the patron")
@@ -196,7 +204,7 @@ func (s *Patreon) updateAndPublish(id uuid.UUID, p mp.Payload, event string) {
 
 // memberIsTable answers whether patreon.member is the plain table updated per
 // patron rather than the materialized view.
-func memberIsTable(ctx context.Context, db *pg.DB) (bool, error) {
+func memberIsTable(ctx context.Context, db orm.DB) (bool, error) {
 	var kind string
 	_, err := db.QueryOneContext(ctx, pg.Scan(&kind), `SELECT relkind::text FROM pg_class WHERE oid = 'patreon."member"'::regclass`)
 	if err != nil {
@@ -372,7 +380,18 @@ func (s *Patreon) refreshMembers(ctx context.Context, wait bool) (bool, error) {
 	if table {
 		return true, rebuildMemberTable(ctx, db)
 	}
+	done, table, err := refreshView(ctx, db, wait)
+	if table {
+		// Swapped for the table while this waited for the lock.
+		return true, rebuildMemberTable(ctx, db)
+	}
+	return done, err
+}
 
+// refreshView refreshes the materialized view under the session lock. It
+// reports table=true, refreshing nothing, when patreon.member turned out to be
+// the table once the lock was taken: the swap holds the same lock.
+func refreshView(ctx context.Context, db *pg.DB, wait bool) (done, table bool, err error) {
 	// REFRESH ... CONCURRENTLY cannot run inside a transaction, so the advisory
 	// lock and the refresh must share one connection from the pool.
 	conn := db.Conn()
@@ -380,15 +399,15 @@ func (s *Patreon) refreshMembers(ctx context.Context, wait bool) (bool, error) {
 
 	if wait {
 		if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock(?)", memberRefreshLockKey); err != nil {
-			return false, errors.Wrap(err, "failed to acquire member refresh lock")
+			return false, false, errors.Wrap(err, "failed to acquire member refresh lock")
 		}
 	} else {
 		var locked bool
 		if _, err := conn.QueryOneContext(ctx, pg.Scan(&locked), "SELECT pg_try_advisory_lock(?)", memberRefreshLockKey); err != nil {
-			return false, errors.Wrap(err, "failed to try member refresh lock")
+			return false, false, errors.Wrap(err, "failed to try member refresh lock")
 		}
 		if !locked {
-			return false, nil
+			return false, false, nil
 		}
 	}
 	// Release on the same connection with a fresh context so a refresh that hit
@@ -402,10 +421,13 @@ func (s *Patreon) refreshMembers(ctx context.Context, wait bool) (bool, error) {
 		}
 	}()
 
-	if _, err := conn.ExecContext(ctx, refreshMembersStmt); err != nil {
-		return false, err
+	if table, err := memberIsTable(ctx, conn); err != nil || table {
+		return false, table, err
 	}
-	return true, nil
+	if _, err := conn.ExecContext(ctx, refreshMembersStmt); err != nil {
+		return false, false, err
+	}
+	return true, false, nil
 }
 
 func (s *Patreon) publish(p mp.Payload, event string) {

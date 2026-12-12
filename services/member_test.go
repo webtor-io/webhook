@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-pg/pg/v10"
 	uuid "github.com/satori/go.uuid"
@@ -168,5 +169,58 @@ func TestSyncPatronTouchesOnlyTheSender(t *testing.T) {
 	}
 	if got := members(t, db); len(got) != 2 || got["B"] != "b@new" || got["C"] != "c@x" {
 		t.Fatalf("after the rebuild: %v", got)
+	}
+}
+
+// The swap to the table holds the refresh lock. A refresh of the view that
+// waited for that lock must find the table and leave it to the rebuild, not
+// run REFRESH on it ("not a materialized view").
+func TestRefreshViewFindsTheSwap(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	for _, q := range []string{
+		`CREATE MATERIALIZED VIEW patreon."member" AS SELECT * FROM patreon.member_src`,
+		`CREATE UNIQUE INDEX member_user_id_unique ON patreon."member" (user_id)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	swap := db.Conn()
+	defer swap.Close()
+	if _, err := swap.Exec(`SELECT pg_advisory_lock(?)`, memberRefreshLockKey); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		done, table bool
+		err         error
+	}
+	got := make(chan result, 1)
+	go func() {
+		done, table, err := refreshView(ctx, db, true)
+		got <- result{done, table, err}
+	}()
+	for i := 0; ; i++ {
+		var waiting int
+		if _, err := db.QueryOne(pg.Scan(&waiting), `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`); err != nil {
+			t.Fatal(err)
+		}
+		if waiting > 0 {
+			break
+		}
+		if i == 250 {
+			t.Fatal("the refresh never waited for the lock")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := swap.Exec(`DROP MATERIALIZED VIEW patreon."member"`); err != nil {
+		t.Fatal(err)
+	}
+	makeTable(t, db)
+	if _, err := swap.Exec(`SELECT pg_advisory_unlock(?)`, memberRefreshLockKey); err != nil {
+		t.Fatal(err)
+	}
+	if r := <-got; r.err != nil || !r.table || r.done {
+		t.Fatalf("refresh after the swap: done=%v table=%v err=%v, want table=true", r.done, r.table, r.err)
 	}
 }

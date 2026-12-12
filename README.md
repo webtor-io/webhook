@@ -13,7 +13,8 @@ memberships.
    row (milliseconds), and `refresh-members` (every 10 min) rebuilds all rows,
    which is what drops memberships that lapse with time alone. The service
    checks which one the database holds on every event, so it runs before and
-   after the swap. Tests that need Postgres run when `WEBHOOK_TEST_PG` names a
+   after the swap. Older builds only know the view: once it is a table, swap
+   back before rolling the service or `refresh-members` below this change. Tests that need Postgres run when `WEBHOOK_TEST_PG` names a
    disposable database (`postgres://…/<name>_test`); they drop its schema
    `patreon`.
 2. NOWPayments — `POST /nowpayments` IPN (HMAC-SHA512 over the key-sorted
