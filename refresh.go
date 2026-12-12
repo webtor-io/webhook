@@ -12,7 +12,7 @@ import (
 func makeRefreshMembersCMD() cli.Command {
 	cmd := cli.Command{
 		Name:   "refresh-members",
-		Usage:  "Refreshes patreon.member materialized view",
+		Usage:  "Rebuilds patreon.member: the materialized view, or the table updated per patron that replaces it",
 		Action: refreshMembers,
 	}
 	cmd.Flags = s.RegisterPatreonFlags(cs.RegisterPGFlags([]cli.Flag{}))
