@@ -10,8 +10,10 @@ memberships.
    `patreon.member_src` (manual DDL in the helmfile repo). `patreon.member` is
    either the materialized view, rebuilt as a whole after every event, or the
    plain table that replaces it: then each event recomputes only its sender's
-   row (milliseconds), and `refresh-members` (every 10 min) rebuilds all rows,
-   which is what drops memberships that lapse with time alone. The service
+   row (milliseconds), and `refresh-members` (hourly) rebuilds all rows,
+   which is what drops memberships that lapse with time alone (about one a
+   week) and repairs a row whose update failed. The rebuild computes the rows
+   without the lock that per-patron updates take, so they do not wait for it. The service
    checks which one the database holds on every event, so it runs before and
    after the swap. Older builds only know the view: once it is a table, swap
    back before rolling the service or `refresh-members` below this change. Tests that need Postgres run when `WEBHOOK_TEST_PG` names a
