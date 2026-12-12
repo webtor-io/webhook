@@ -224,3 +224,37 @@ func TestRefreshViewFindsTheSwap(t *testing.T) {
 		t.Fatalf("refresh after the swap: done=%v table=%v err=%v, want table=true", r.done, r.table, r.err)
 	}
 }
+
+// The rebuild computes its rows before it takes the lock, so per-patron
+// updates do not wait for it, and it recomputes the patrons whose messages
+// were stored while it computed: a slow member_src stands in for production's
+// 15-35 s.
+func TestRebuildComputesOutsideTheLock(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	makeTable(t, db)
+	store(t, db, "A", "a@x", "active_patron")
+	if _, err := db.Exec(`ALTER VIEW patreon.member_src RENAME TO member_src_fast`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE VIEW patreon.member_src AS SELECT f.* FROM patreon.member_src_fast f, (SELECT pg_sleep(1.5)) s`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- rebuildMemberTable(ctx, db) }()
+	time.Sleep(500 * time.Millisecond)
+	var held int
+	if _, err := db.QueryOne(pg.Scan(&held), `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted`); err != nil {
+		t.Fatal(err)
+	}
+	if held != 0 {
+		t.Error("the rebuild holds the lock while it computes")
+	}
+	store(t, db, "D", "d@x", "active_patron") // after the rebuild's snapshot
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := members(t, db); got["A"] != "a@x" || got["D"] != "d@x" || len(got) != 2 {
+		t.Fatalf("after the rebuild: %v, want A and D", got)
+	}
+}

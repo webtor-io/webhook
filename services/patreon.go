@@ -193,7 +193,7 @@ func (s *Patreon) updateAndPublish(id uuid.UUID, p mp.Payload, event string) {
 		uid, err := syncPatron(ctx, db, id)
 		s.syncMu.Unlock()
 		if err != nil {
-			// The next full rebuild (refresh-members, every 10 min) repairs the row.
+			// The next full rebuild (refresh-members, hourly) repairs the row.
 			log.WithError(err).WithField("message_id", id).Error("failed to update patreon.member for the patron")
 		} else if uid != "" {
 			log.WithField("patreon_user_id", uid).Info("patreon.member updated for the patron")
@@ -231,33 +231,58 @@ func syncPatron(ctx context.Context, db *pg.DB, id uuid.UUID) (string, error) {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?)`, memberRefreshLockKey); err != nil {
 			return errors.Wrap(err, "failed to acquire member refresh lock")
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM patreon."member" WHERE user_id = ?`, *uid); err != nil {
-			return errors.Wrap(err, "failed to drop the patron's row")
-		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO patreon."member" (`+memberColumns+`) SELECT `+memberColumns+` FROM patreon.member_src WHERE user_id = ?`, *uid)
-		return errors.Wrap(err, "failed to compute the patron's row")
+		return syncUser(ctx, tx, *uid)
 	})
 	return *uid, err
 }
 
+// syncUser recomputes one patron's row in tx, which holds the lock.
+func syncUser(ctx context.Context, tx *pg.Tx, uid string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM patreon."member" WHERE user_id = ?`, uid); err != nil {
+		return errors.Wrap(err, "failed to drop the patron's row")
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO patreon."member" (`+memberColumns+`) SELECT `+memberColumns+` FROM patreon.member_src WHERE user_id = ?`, uid)
+	return errors.Wrap(err, "failed to compute the patron's row")
+}
+
 // rebuildMemberTable recomputes every row of the patreon.member table. Rows
 // also change with time alone (a message counts only within its pledge
-// cadence plus 5 days), which no message announces: this is what applies that.
-// Readers see the old rows until the commit.
+// cadence plus 5 days), which no message announces: this is what applies that
+// (4 patrons in 30 days to 2026-12-12), and it repairs a row whose per-patron
+// update failed. Readers see the old rows until the commit.
+//
+// The rows are computed first (15-35 s in 2026-12) without the lock, so
+// per-patron updates do not wait for the rebuild. A message stored meanwhile
+// may be missing from what was computed: once the lock is held, the patrons
+// of messages stored since a minute before the rebuild began are recomputed
+// (the minute covers a message stamped before and committed after).
 func rebuildMemberTable(ctx context.Context, db *pg.DB) error {
 	return db.RunInTransaction(ctx, func(tx *pg.Tx) error {
-		// ponytail: the lock is held through the whole rebuild (15-35 s in
-		// 2026-12), so a per-patron update that lands meanwhile waits for it.
-		// If that wait starts to matter, compute outside the lock and recompute
-		// the patrons who wrote meanwhile.
+		if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE member_next ON COMMIT DROP AS SELECT `+memberColumns+` FROM patreon.member_src`); err != nil {
+			return errors.Wrap(err, "failed to compute patreon.member")
+		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?)`, memberRefreshLockKey); err != nil {
 			return errors.Wrap(err, "failed to acquire member refresh lock")
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM patreon."member"`); err != nil {
 			return errors.Wrap(err, "failed to clear patreon.member")
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO patreon."member" (`+memberColumns+`) SELECT `+memberColumns+` FROM patreon.member_src`)
-		return errors.Wrap(err, "failed to rebuild patreon.member")
+		if _, err := tx.ExecContext(ctx, `INSERT INTO patreon."member" (`+memberColumns+`) SELECT `+memberColumns+` FROM member_next`); err != nil {
+			return errors.Wrap(err, "failed to fill patreon.member")
+		}
+		// now() is the start of this transaction.
+		var since []string
+		if _, err := tx.QueryContext(ctx, pg.Scan(pg.Array(&since)), `SELECT coalesce(array_agg(DISTINCT u), '{}') FROM (
+			SELECT patreon.message_user_id(payload) AS u FROM patreon.message WHERE created_at >= now() - interval '1 minute') m
+			WHERE u IS NOT NULL`); err != nil {
+			return errors.Wrap(err, "failed to read the patrons who wrote during the rebuild")
+		}
+		for _, uid := range since {
+			if err := syncUser(ctx, tx, uid); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
