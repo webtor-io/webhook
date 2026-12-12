@@ -6,7 +6,17 @@ memberships.
 ## Webhook receivers (public, whitelisted on the ingress)
 
 1. Patreon — `POST /patreon`, raw events stored in `patreon.message`,
-   membership derived via the `patreon.member` materialized view.
+   membership derived into `patreon.member` by the rules in the view
+   `patreon.member_src` (manual DDL in the helmfile repo). `patreon.member` is
+   either the materialized view, rebuilt as a whole after every event, or the
+   plain table that replaces it: then each event recomputes only its sender's
+   row (milliseconds), and `refresh-members` (every 10 min) rebuilds all rows,
+   which is what drops memberships that lapse with time alone. The service
+   checks which one the database holds on every event, so it runs before and
+   after the swap. Older builds only know the view: once it is a table, swap
+   back before rolling the service or `refresh-members` below this change. Tests that need Postgres run when `WEBHOOK_TEST_PG` names a
+   disposable database (`postgres://…/<name>_test`); they drop its schema
+   `patreon`.
 2. NOWPayments — `POST /nowpayments` IPN (HMAC-SHA512 over the key-sorted
    JSON body, `x-nowpayments-sig` header). Raw callbacks stored in
    `nowpayments.message`; on `finished` the payment grants/extends
