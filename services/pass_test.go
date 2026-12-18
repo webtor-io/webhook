@@ -344,7 +344,7 @@ func TestPassTransport(t *testing.T) {
 		{"PUT", "/pass/link/" + uuid.NewV4().String(), `{"user_id":"u1","email":"a@x"}`},
 		{"POST", "/pass/peek", `{"code":"X"}`},
 		{"POST", "/pass/ending", `{"from":"2027-01-01T00:00:00Z","to":"2027-01-02T00:00:00Z"}`},
-		// task 6 adds the row of redeem
+		{"POST", "/pass/redeem", `{"code":"X","user_id":"u2","email":"f@x","account_first_seen_at":"2026-12-20T00:00:00Z"}`},
 	}
 	for _, r := range routes {
 		if c, _ := passDo(t, &Pass{cfg: PassConfig{}}, r.method, r.path, r.body); c != 503 {

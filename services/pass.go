@@ -88,6 +88,7 @@ func (s *Pass) RegisterHandlers(web *Web) {
 	web.RegisterProvider("PUT /pass/link/{link_id}", s.gate(s.handleLink))
 	web.RegisterProvider("POST /pass/peek", s.gate(s.handlePeek))
 	web.RegisterProvider("POST /pass/ending", s.gate(s.handleEnding))
+	web.RegisterProvider("POST /pass/redeem", s.gate(s.handleRedeem))
 }
 
 func (s *Pass) gate(h http.HandlerFunc) http.HandlerFunc {

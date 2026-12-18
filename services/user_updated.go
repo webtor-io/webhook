@@ -2,6 +2,7 @@ package services
 
 import (
 	"encoding/json"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	cs "github.com/webtor-io/common-services"
@@ -35,6 +36,13 @@ type UserUpdated struct {
 	// ever gone through — the one fact that tells a failed FIRST charge (the
 	// end of a trial) from a failed renewal. nil when unknown.
 	LifetimeSupportCents *int `json:"lifetime_support_cents,omitempty"`
+	// Friends Pass, only source=pass.
+	// UserID is the web-ui account uuid.
+	UserID string `json:"user_id,omitempty"`
+	// PassExpiresAt is the end of the term, only pass.redeemed.
+	PassExpiresAt *time.Time `json:"pass_expires_at,omitempty"`
+	// TierName is the tier of the link, only pass.redeemed.
+	TierName string `json:"tier_name,omitempty"`
 }
 
 // publishUserUpdated emits the user.updated event every membership source
