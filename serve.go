@@ -34,7 +34,6 @@ func serve(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	_ = passCfg
 
 	// Setting DB
 	db := cs.NewPG(c)
@@ -81,6 +80,10 @@ func serve(c *cli.Context) error {
 		"nowpayments": np,
 	})
 	invoice.RegisterHandlers(web)
+
+	// Friends Pass API (same cluster-only rule as the invoice API; PASS_TIER unset → 503)
+	pass := s.NewPass(db, nats, passCfg)
+	pass.RegisterHandlers(web)
 
 	// Setting ServeService
 	serve := cs.NewServe(probe, web)

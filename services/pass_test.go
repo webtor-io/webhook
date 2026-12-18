@@ -1,10 +1,17 @@
 package services
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -263,5 +270,196 @@ func TestPassGiverTier(t *testing.T) {
 		if r := giver(e); len(r) != 0 {
 			t.Errorf("%s: %+v", e, r)
 		}
+	}
+}
+
+// ---- Task 3: Pass service, transport, POST /pass/giver ----
+
+var testPassCfg = PassConfig{Tier: "silver", Days: 14}
+
+type passEvents struct {
+	mu  sync.Mutex
+	got []UserUpdated
+}
+
+func (e *passEvents) add(m UserUpdated) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.got = append(e.got, m)
+}
+
+func newTestPass(t *testing.T, cfg PassConfig) (*Pass, *pg.DB, *passEvents) {
+	t.Helper()
+	db := passTestDB(t)
+	ev := &passEvents{}
+	return &Pass{db: db, cfg: cfg, publish: ev.add}, db, ev
+}
+
+func passDo(t *testing.T, p *Pass, method, path, body string) (int, []byte) {
+	t.Helper()
+	web := &Web{handler: http.NewServeMux()}
+	p.RegisterHandlers(web)
+	rec := httptest.NewRecorder()
+	web.handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+	return rec.Code, rec.Body.Bytes()
+}
+
+// insertLink: pass_tier_id 2, pass_days 14, expires_at = created_at + 30 days.
+func insertLink(t *testing.T, db *pg.DB, payerKey, giverUserID string, createdAt time.Time) (linkID, code string) {
+	t.Helper()
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	code = base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b)
+	if _, err := db.QueryOne(pg.Scan(&linkID), `INSERT INTO pass.link
+		(link_id, code, giver_payer_key, giver_user_id, giver_tier_id, pass_tier_id, pass_days, created_at, expires_at)
+		VALUES (gen_random_uuid(), ?0, ?1, ?2, 2, 2, 14, ?3::timestamptz, ?3::timestamptz + interval '30 days') RETURNING link_id::text`,
+		code, payerKey, giverUserID, createdAt); err != nil {
+		t.Fatal(err)
+	}
+	return linkID, code
+}
+
+func giver(t *testing.T, p *Pass, userID, email, pid string) passGiverResponse {
+	t.Helper()
+	body, _ := json.Marshal(passUserRequest{UserID: userID, Email: email, PatreonUserID: pid})
+	code, out := passDo(t, p, "POST", "/pass/giver", string(body))
+	if code != 200 {
+		t.Fatalf("giver: %d %s", code, out)
+	}
+	var r passGiverResponse
+	if err := json.Unmarshal(out, &r); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// No PG: db == nil — transport errors are answered before the database.
+func TestPassTransport(t *testing.T) {
+	routes := []struct{ method, path, body string }{
+		{"POST", "/pass/giver", `{"user_id":"u1","email":"a@x"}`},
+		// tasks 4-6 add the rows of their handlers
+	}
+	for _, r := range routes {
+		if c, _ := passDo(t, &Pass{cfg: PassConfig{}}, r.method, r.path, r.body); c != 503 {
+			t.Errorf("%s %s without PASS_TIER: %d, want 503", r.method, r.path, c)
+		}
+		if c, _ := passDo(t, &Pass{cfg: testPassCfg}, r.method, r.path, "{"); c != 400 {
+			t.Errorf("%s %s bad json: %d, want 400", r.method, r.path, c)
+		}
+	}
+	p := &Pass{cfg: testPassCfg}
+	for _, b := range []string{`{"user_id":"u1"}`, `{"email":"a@x"}`, `{"user_id":"","email":"a@x"}`} {
+		if c, _ := passDo(t, p, "POST", "/pass/giver", b); c != 400 {
+			t.Errorf("giver %s: %d, want 400", b, c)
+		}
+	}
+}
+
+func TestPassGiver(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	seedPatron(t, db, "P3", "gold@x", 3, 15, false)
+	seedPatron(t, db, "PB", "b@x", 1, 2, false)
+	seedManual(t, db, "g@webtor.invalid", 2, nil)
+
+	if got, want := giver(t, p, "u1", "a@x", ""), (passGiverResponse{State: "active", TierID: 2, Limit: 3, Links: []passLink{}}); !reflect.DeepEqual(got, want) {
+		t.Errorf("silver: %+v", got)
+	}
+	if got := giver(t, p, "u3", "gold@x", ""); got.Limit != 5 || got.State != "active" || got.TierID != 3 {
+		t.Errorf("gold: %+v", got)
+	}
+	if got := giver(t, p, "ug", "g@webtor.invalid", ""); got.State != "active" || !got.Unlimited || got.Limit != 0 {
+		t.Errorf("tech: %+v", got)
+	}
+	if got := giver(t, p, "ub", "b@x", ""); got.State != "none" || got.TierID != 1 || got.Limit != 0 || got.Links == nil {
+		t.Errorf("bronze: %+v", got)
+	}
+	insertLink(t, db, "patreon:PX", "ux", time.Now())
+	if got := giver(t, p, "ux", "x@x", ""); got.State != "paused" || got.TierID != 0 || len(got.Links) != 1 {
+		t.Errorf("paused: %+v", got)
+	}
+	gold := &Pass{db: db, cfg: PassConfig{Tier: "gold", Days: 14}, publish: func(UserUpdated) {}}
+	if got := giver(t, gold, "u1", "a@x", ""); got.State != "none" {
+		t.Errorf("silver payer, gold pass: %+v", got)
+	}
+	for _, tier := range []string{"diamond", "free"} {
+		bad := &Pass{db: db, cfg: PassConfig{Tier: tier, Days: 14}}
+		if c, _ := passDo(t, bad, "POST", "/pass/giver", `{"user_id":"u1","email":"a@x"}`); c != 503 {
+			t.Errorf("PASS_TIER=%s: %d, want 503", tier, c)
+		}
+	}
+}
+
+func TestPassGiverLinks(t *testing.T) {
+	if n := time.Now().UTC(); n.Day() == 1 && n.Hour() == 0 && n.Minute() == 0 {
+		t.Skip("first minute of a UTC month")
+	}
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	seedPatron(t, db, "P2", "b@x", 2, 5, false)
+	now := time.Now()
+	for i := 0; i < 101; i++ {
+		insertLink(t, db, "patreon:P1", "u1", now.Add(-time.Duration(i)*time.Minute))
+	}
+	r := giver(t, p, "u1", "a@x", "")
+	if len(r.Links) != 100 {
+		t.Fatalf("links=%d, want 100", len(r.Links))
+	}
+	for i := 1; i < len(r.Links); i++ {
+		if r.Links[i].CreatedAt.After(r.Links[i-1].CreatedAt) {
+			t.Fatalf("not newest first at %d", i)
+		}
+	}
+
+	// states, on payer P2
+	_, c0 := insertLink(t, db, "patreon:P2", "u2", now.Add(-10*time.Minute))  // active
+	idR, _ := insertLink(t, db, "patreon:P2", "u2", now.Add(-20*time.Minute)) // redeemed
+	idV, _ := insertLink(t, db, "patreon:P2", "u2", now.Add(-30*time.Minute)) // revoked
+	idE, _ := insertLink(t, db, "patreon:P2", "u2", now.Add(-40*time.Minute)) // expired
+	for _, q := range []string{
+		`UPDATE pass.link SET redeemed_at = now(), recipient_fp = pass.fp('r@x'), pass_expires_at = now() + interval '14 days' WHERE link_id = ?0::uuid`,
+		`UPDATE pass.link SET redeemed_at = now(), recipient_fp = pass.fp('v@x'), pass_expires_at = now() + interval '14 days', revoked_at = now() WHERE link_id = ?1::uuid`,
+		`UPDATE pass.link SET expires_at = now() - interval '1 second' WHERE link_id = ?2::uuid`,
+	} {
+		if _, err := db.Exec(q, idR, idV, idE); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r = giver(t, p, "u2", "b@x", "")
+	want := map[string]string{idR: "redeemed", idV: "revoked", idE: "expired"}
+	raw := map[string]bool{}
+	for _, l := range r.Links {
+		if l.LinkID == "" {
+			t.Fatal("empty link_id")
+		}
+		if w, ok := want[l.LinkID]; ok {
+			if l.State != w || l.Code != "" {
+				t.Errorf("%s: state=%s code=%q want %s without code", l.LinkID, l.State, l.Code, w)
+			}
+			raw[l.LinkID] = true
+		} else if l.State != "active" || l.Code != c0 || l.TierName != "silver" || l.Days != 14 || l.TierID != 2 {
+			t.Errorf("active link: %+v", l)
+		}
+	}
+	if len(raw) != 3 || len(r.Links) != 4 {
+		t.Errorf("links: %d, matched %d", len(r.Links), len(raw))
+	}
+	_, out := passDo(t, p, "POST", "/pass/giver", `{"user_id":"u2","email":"b@x"}`)
+	if n := strings.Count(string(out), `"code"`); n != 1 {
+		t.Errorf("code keys in JSON: %d, want 1", n)
+	}
+
+	// Used: month boundary in UTC
+	seedPatron(t, db, "P4", "d@x", 2, 5, false)
+	ms := time.Date(now.UTC().Year(), now.UTC().Month(), 1, 0, 0, 0, 0, time.UTC)
+	insertLink(t, db, "patreon:P4", "u4", ms.Add(-time.Minute))
+	if u := giver(t, p, "u4", "d@x", "").Used; u != 0 {
+		t.Errorf("used before month start: %d", u)
+	}
+	insertLink(t, db, "patreon:P4", "u4", time.Now())
+	if u := giver(t, p, "u4", "d@x", "").Used; u != 1 {
+		t.Errorf("used: %d, want 1", u)
 	}
 }
