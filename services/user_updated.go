@@ -16,7 +16,7 @@ import (
 // consumers that decode only Email keep working unchanged.
 type UserUpdated struct {
 	Email string `json:"email"`
-	// Source names the membership provider: "patreon" or "crypto".
+	// Source names the membership provider: "patreon", "crypto" or "pass" (Friends Pass).
 	Source string `json:"source,omitempty"`
 	// Event is the provider's own event type (Patreon: X-Patreon-Event,
 	// e.g. members:create, members:pledge:create).
@@ -45,15 +45,23 @@ type UserUpdated struct {
 	TierName string `json:"tier_name,omitempty"`
 }
 
+// logFields identifies the user in logs: pass events carry user_id, never the email (pass logs hold no email).
+func (m UserUpdated) logFields() *log.Entry {
+	if m.Source == "pass" {
+		return log.WithField("user_id", m.UserID)
+	}
+	return log.WithField("email", m.Email)
+}
+
 // publishUserUpdated emits the user.updated event every membership source
-// (Patreon, crypto) publishes after a change, so consumers (web-ui) drop
+// (Patreon, crypto, Friends Pass) publishes after a change, so consumers (web-ui) drop
 // their cached claims for the email and can react to the change itself.
 func publishUserUpdated(nats *cs.NATS, msg UserUpdated) {
 	if msg.Email == "" {
 		return
 	}
 	if nats == nil {
-		log.WithField("email", msg.Email).Info("nats service not configured, skipping publish")
+		msg.logFields().Info("nats service not configured, skipping publish")
 		return
 	}
 	b, err := json.Marshal(msg)
@@ -70,5 +78,5 @@ func publishUserUpdated(nats *cs.NATS, msg UserUpdated) {
 		log.WithError(err).Error("failed to publish to nats")
 		return
 	}
-	log.WithField("email", msg.Email).WithField("event", msg.Event).Info("published to nats")
+	msg.logFields().WithField("event", msg.Event).Info("published to nats")
 }

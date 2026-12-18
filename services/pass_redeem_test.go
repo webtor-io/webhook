@@ -2,6 +2,7 @@ package services
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-pg/pg/v10"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 func TestUserUpdatedJSON(t *testing.T) {
@@ -296,5 +298,30 @@ func TestPassRedeemConcurrent(t *testing.T) {
 	defer ev.mu.Unlock()
 	if len(ev.got) != 2 {
 		t.Errorf("events: %d, want 2 (one per link)", len(ev.got))
+	}
+}
+
+func TestPublishUserUpdatedLogs(t *testing.T) {
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+	// nil NATS: the no-NATS path. The "published to nats" line uses the same logFields and needs a live NATS.
+	publishUserUpdated(nil, UserUpdated{Email: "secret@f.x", Source: "pass", Event: "pass.redeemed", UserID: "u2"})
+	if len(hook.AllEntries()) == 0 {
+		t.Fatal("no log entry")
+	}
+	for _, e := range hook.AllEntries() {
+		if strings.Contains(e.Message, "secret@f.x") || e.Data["user_id"] != "u2" {
+			t.Errorf("pass entry: %q %v", e.Message, e.Data)
+		}
+		for k, v := range e.Data {
+			if k == "email" || strings.Contains(fmt.Sprint(v), "secret@f.x") {
+				t.Errorf("pass entry carries the email in %q", k)
+			}
+		}
+	}
+	hook.Reset()
+	publishUserUpdated(nil, UserUpdated{Email: "p@x", Source: "patreon", Event: "members:create"})
+	if e := hook.LastEntry(); e == nil || e.Data["email"] != "p@x" {
+		t.Errorf("patreon entry: %+v", e)
 	}
 }
