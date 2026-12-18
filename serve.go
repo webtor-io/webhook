@@ -25,16 +25,23 @@ func configureServe(c *cli.Command) {
 	c.Flags = s.RegisterNowPaymentsFlags(c.Flags)
 	c.Flags = cs.RegisterNATSFlags(c.Flags)
 	c.Flags = cs.RegisterPGFlags(c.Flags)
+	c.Flags = s.RegisterPassFlags(c.Flags)
 }
 
 func serve(c *cli.Context) error {
+	// Friends Pass settings: checked before any connection, so a typo fails without DB
+	passCfg, err := s.NewPassConfig(c)
+	if err != nil {
+		return err
+	}
+
 	// Setting DB
 	db := cs.NewPG(c)
 	defer db.Close()
 
 	// Setting Migrations
 	m := cs.NewPGMigration(db)
-	err := m.Run()
+	err = m.Run()
 	if err != nil {
 		return err
 	}
@@ -71,8 +78,12 @@ func serve(c *cli.Context) error {
 	// path whitelist is what keeps these routes off the internet)
 	invoice := s.NewInvoice(db, map[string]s.InvoiceProvider{
 		"nowpayments": np,
-	})
+	}, passCfg)
 	invoice.RegisterHandlers(web)
+
+	// Friends Pass API (same cluster-only rule as the invoice API; PASS_TIER unset → 503)
+	pass := s.NewPass(db, nats, passCfg)
+	pass.RegisterHandlers(web)
 
 	// Setting ServeService
 	serve := cs.NewServe(probe, web)

@@ -17,8 +17,8 @@ memberships.
    checks which one the database holds on every event, so it runs before and
    after the swap. Older builds only know the view: once it is a table, swap
    back before rolling the service or `refresh-members` below this change. Tests that need Postgres run when `WEBHOOK_TEST_PG` names a
-   disposable database (`postgres://…/<name>_test`); they drop its schema
-   `patreon`.
+   disposable database (`postgres://…/<name>_test`); they drop its schemas
+   `patreon`, `billing`, `manual`, `pass` and the table `public.tier`.
 2. NOWPayments — `POST /nowpayments` IPN (HMAC-SHA512 over the key-sorted
    JSON body, `x-nowpayments-sig` header). Raw callbacks stored in
    `nowpayments.message`; on `finished` the payment grants/extends
@@ -57,8 +57,15 @@ request (`"provider": "nowpayments"` for now, dispatched via the
     gives no link that carries it). web-ui hands a code out only while it has
     at least 72 h left.
 
-  Every list is always an array; a missing key means a webhook older than
-  that part of the catalog.
+  - `friends_pass` — the current Friends Pass gift: `tier_id`, `tier_name`
+    and `days` (from `PASS_TIER` and `PASS_DAYS`, the tier looked up by name in
+    `tier`). Absent when there is no offer: `PASS_TIER` is unset or is not a
+    paid tier in `tier` (a warning is logged), or the webhook is older than
+    passes.
+
+  The three lists are always arrays; a missing list key means a webhook older
+  than that part of the catalog. `friends_pass` is the exception: its absence
+  means no offer or an older webhook.
 
   The promo index is checked per row, so move the promo in two statements —
   `UPDATE price SET is_promo = false WHERE is_promo;` then set it on the new
@@ -80,7 +87,58 @@ request (`"provider": "nowpayments"` for now, dispatched via the
 
   To withdraw a code early, move its `expires_at` to now; keep the row.
 
-These routes carry no auth (cluster-internal, matching the other webtor
-services) — the ingress path whitelist, which covers only the receivers
-above, is what keeps them off the internet. Never widen it back to `/`.
+These routes, and `/pass/*` below, carry no auth (cluster-internal, matching
+the other webtor services) — the ingress path whitelist, which covers only the
+receivers above, is the only thing keeping them off the internet. Never widen
+it back to `/`, and never add `/pass` to the ingress.
 Empty `NOWPAYMENTS_API_KEY` disables invoice creation at the provider.
+
+### Friends Pass API (cluster-internal, no auth)
+
+A paying member gives a link; the recipient redeems it for a time-limited
+membership on the gift tier. Called by web-ui only.
+
+- `POST /pass/giver` — what the giver may do and their links
+- `PUT /pass/link/{link_id}` — create a link (idempotent per caller-supplied uuid)
+- `POST /pass/peek` — look a link up by code
+- `POST /pass/redeem` — activate a link for a user
+- `POST /pass/ending` — every redeemed, unrevoked pass whose `pass_expires_at` falls in `[from, to)`: `recipient_user_id`, `pass_expires_at`, `tier_name`
+
+`PUT /pass/link` answers 400 when the `link_id` already belongs to another account.
+`/pass/giver` and `PUT /pass/link` answer 503 when `PASS_TIER` names no paid tier in
+`tier` (start and `/prices` log a Warn).
+
+No auth, like the invoice API: the ingress path whitelist is the only
+protection. Never add `/pass` to the ingress.
+
+Settings:
+
+- `PASS_TIER` — the gift tier name (matched in `tier`, lowercased). Empty =
+  passes are off: `/pass/*` answers 503, `/prices` has no `friends_pass`, one
+  Info line at start, no FATAL.
+- `PASS_DAYS` — the term, 1…365. Outside it with `PASS_TIER` set = FATAL at start.
+- `PASS_MAX_ACTIVE` — ceiling of active passes, `0` = none. Negative with
+  `PASS_TIER` set = FATAL at start.
+
+The tier and term are stored on the link when it is created, so changing the
+settings never alters links already given.
+
+Never run `migrate down` past 9 in production: `9_pass.tx.down.sql` drops schema `pass` — every link, every active pass and the one-gift-per-email history. Roll back by image (the schema stays) and stop gifts with the kill switch.
+
+A refusal is HTTP 200 `{"ok":false,"reason":"<code>"}`. Codes: `not_paying`,
+`limit` (link creation); `not_found`, `expired`, `used`, `giver_not_paying`,
+`self`, `already_received`, `not_new`, `patreon_history`, `has_tier`,
+`capacity` (redeem; `not_found` also from peek).
+
+State lives in schema `pass`: table `pass.link` and helper functions, among
+them `pass.fp(text)` — the email fingerprint, defined only there (claims-provider
+calls it too).
+
+Kill switch (irreversible — revoked links cannot be restored):
+
+```sql
+UPDATE pass.link SET revoked_at = now() WHERE revoked_at IS NULL;
+```
+
+Before the rollout, create the index on `patreon.message` for the by-email
+history lookup by hand (it is not a migration; see the helmfile change).
