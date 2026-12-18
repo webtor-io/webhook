@@ -37,14 +37,14 @@ RETURNS TABLE (tier_id smallint, payer_key text) LANGUAGE plpgsql STABLE AS $$
 BEGIN
     RETURN QUERY
     SELECT s.tier_id, s.payer_key FROM (
-        SELECT m.tier_id,
+        SELECT m.tier_id::smallint,
                CASE WHEN m.user_id IS NULL THEN 'email:' || encode(pass.fp(m.email), 'hex')
                     ELSE 'patreon:' || m.user_id END AS payer_key
         FROM patreon."member" m
         WHERE NOT m.trial AND m.total > 0
           AND (lower(m.email) = lower(btrim(_email)) OR m.user_id = _patreon_user_id)
         UNION ALL
-        SELECT b.tier_id, 'email:' || encode(pass.fp(b.email), 'hex')
+        SELECT b.tier_id::smallint, 'email:' || encode(pass.fp(b.email), 'hex')
         FROM billing.member b
         WHERE b.expire_at > now() AND lower(b.email) = lower(btrim(_email))
           AND EXISTS (SELECT 1 FROM billing.payment p
@@ -95,7 +95,7 @@ BEGIN
     SELECT s.tier_id, s.payer_key, s.unlimited FROM (
         SELECT p.tier_id, p.payer_key, false AS unlimited FROM pass.paid_tier(_email, _patreon_user_id) p
         UNION ALL
-        SELECT m.tier_id, 'tech:' || encode(pass.fp(m.email), 'hex'), true
+        SELECT m.tier_id::smallint, 'tech:' || encode(pass.fp(m.email), 'hex'), true
         FROM manual.member m
         WHERE m.tier_id > 0 AND (m.expire_at IS NULL OR m.expire_at > now())
           AND lower(btrim(m.email)) = lower(btrim(_email)) AND lower(btrim(m.email)) LIKE '%.invalid'

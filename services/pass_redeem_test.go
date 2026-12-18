@@ -479,3 +479,19 @@ func mustLinkRaw(t *testing.T, db *pg.DB) string {
 	_, code := insertLink(t, db, "patreon:P1", "u1", time.Now())
 	return code
 }
+
+// The ceiling is `count >= MaxActive`: with exactly MaxActive active passes the next redeem is refused.
+func TestPassRedeemCeilingBoundary(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	fresh := func() string { _, code := insertLink(t, db, "patreon:P1", "u1", time.Now()); return code }
+	if st, resp, reason := redeem(t, p, redeemReq(fresh(), "u5", "one@x")); st != 200 || !resp.OK {
+		t.Fatalf("first: %d %+v %q", st, resp, reason)
+	}
+	p1 := &Pass{db: db, cfg: PassConfig{Tier: "silver", Days: 14, MaxActive: 1}, publish: func(UserUpdated) {}}
+	wantRedeemRefusal(t, p1, redeemReq(fresh(), "u6", "two@x"), "capacity")
+	p2 := &Pass{db: db, cfg: PassConfig{Tier: "silver", Days: 14, MaxActive: 2}, publish: func(UserUpdated) {}}
+	if st, resp, reason := redeem(t, p2, redeemReq(fresh(), "u6", "two@x")); st != 200 || !resp.OK {
+		t.Errorf("MaxActive 2 with one active: %d %+v %q, want ok", st, resp, reason)
+	}
+}

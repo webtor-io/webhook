@@ -102,7 +102,11 @@ membership on the gift tier. Called by web-ui only.
 - `PUT /pass/link/{link_id}` — create a link (idempotent per caller-supplied uuid)
 - `POST /pass/peek` — look a link up by code
 - `POST /pass/redeem` — activate a link for a user
-- `POST /pass/ending` — a recipient's pass that is about to end
+- `POST /pass/ending` — every redeemed, unrevoked pass whose `pass_expires_at` falls in `[from, to)`: `recipient_user_id`, `pass_expires_at`, `tier_name`
+
+`PUT /pass/link` answers 400 when the `link_id` already belongs to another account.
+`/pass/giver` and `PUT /pass/link` answer 503 when `PASS_TIER` names no paid tier in
+`tier` (start and `/prices` log a Warn).
 
 No auth, like the invoice API: the ingress path whitelist is the only
 protection. Never add `/pass` to the ingress.
@@ -118,6 +122,8 @@ Settings:
 
 The tier and term are stored on the link when it is created, so changing the
 settings never alters links already given.
+
+Never run `migrate down` past 9 in production: `9_pass.tx.down.sql` drops schema `pass` — every link, every active pass and the one-gift-per-email history. Roll back by image (the schema stays) and stop gifts with the kill switch.
 
 A refusal is HTTP 200 `{"ok":false,"reason":"<code>"}`. Codes: `not_paying`,
 `limit` (link creation); `not_found`, `expired`, `used`, `giver_not_paying`,

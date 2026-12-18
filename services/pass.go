@@ -157,7 +157,7 @@ const passStateSQL = `CASE WHEN l.revoked_at IS NOT NULL THEN 'revoked'
 
 const selectPassLinksSQL = `
 	SELECT l.link_id::text AS link_id,
-	       CASE WHEN l.revoked_at IS NULL AND l.redeemed_at IS NULL AND l.expires_at > now() THEN l.code ELSE '' END AS code,
+	       CASE WHEN (` + passStateSQL + `) = 'active' THEN l.code ELSE '' END AS code,
 	       ` + passStateSQL + ` AS state,
 	       l.pass_tier_id AS tier_id, COALESCE(t.name, '') AS tier_name, l.pass_days AS days,
 	       l.created_at, l.expires_at, l.redeemed_at
@@ -307,7 +307,7 @@ func (s *Pass) handleLink(w http.ResponseWriter, r *http.Request) {
 		lf.WithError(err).Error(msg)
 		w.WriteHeader(http.StatusInternalServerError)
 	}
-	// existing answers the repeat; it returns false once a response was written.
+	// existing answers the repeat; it returns true once a response was written.
 	existing := func() (done bool) {
 		var owner []string
 		if _, err := s.db.QueryContext(ctx, &owner, `SELECT giver_user_id FROM pass.link WHERE link_id = ?`, id.String()); err != nil {
@@ -397,7 +397,9 @@ func (s *Pass) handleLink(w http.ResponseWriter, r *http.Request) {
 	if created {
 		lf.Info("pass link created")
 	}
-	existing()
+	if !existing() {
+		fail(errors.New("pass link vanished"), "pass link")
+	}
 }
 
 // writeLink answers 200 {"ok":true,"link":...} from the stored row.

@@ -946,3 +946,26 @@ func TestPassEnding(t *testing.T) {
 		t.Errorf("empty window: %s", raw)
 	}
 }
+
+// Production's manual.member.tier_id may be integer: RETURN QUERY needs exact types, so the tier
+// functions cast. The functions are plpgsql, so the column can change after they are created.
+func TestPassTierFunctionsIntegerColumn(t *testing.T) {
+	db := passTestDB(t)
+	if _, err := db.Exec(`ALTER TABLE manual.member ALTER COLUMN tier_id TYPE integer`); err != nil {
+		t.Fatal(err)
+	}
+	seedManual(t, db, "tech@x.invalid", 3, nil)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	seedCrypto(t, db, "c@x", 1, time.Now().Add(time.Hour), "finished")
+	var g int
+	if _, err := db.QueryOne(pg.Scan(&g), `SELECT tier_id FROM pass.giver_tier('tech@x.invalid', NULL)`); err != nil || g != 3 {
+		t.Errorf("giver_tier: %d %v, want 3", g, err)
+	}
+	var n int
+	if _, err := db.QueryOne(pg.Scan(&n), `SELECT count(*) FROM pass.paid_tier('a@x', NULL)`); err != nil || n != 1 {
+		t.Errorf("paid_tier patron: %d %v", n, err)
+	}
+	if _, err := db.QueryOne(pg.Scan(&n), `SELECT count(*) FROM pass.paid_tier('c@x', NULL)`); err != nil || n != 1 {
+		t.Errorf("paid_tier crypto: %d %v", n, err)
+	}
+}
