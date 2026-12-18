@@ -25,16 +25,24 @@ func configureServe(c *cli.Command) {
 	c.Flags = s.RegisterNowPaymentsFlags(c.Flags)
 	c.Flags = cs.RegisterNATSFlags(c.Flags)
 	c.Flags = cs.RegisterPGFlags(c.Flags)
+	c.Flags = s.RegisterPassFlags(c.Flags)
 }
 
 func serve(c *cli.Context) error {
+	// Friends Pass settings: checked before any connection, so a typo fails without DB
+	passCfg, err := s.NewPassConfig(c)
+	if err != nil {
+		return err
+	}
+	_ = passCfg
+
 	// Setting DB
 	db := cs.NewPG(c)
 	defer db.Close()
 
 	// Setting Migrations
 	m := cs.NewPGMigration(db)
-	err := m.Run()
+	err = m.Run()
 	if err != nil {
 		return err
 	}
