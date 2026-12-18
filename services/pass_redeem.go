@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -35,6 +36,72 @@ type passRedeemRow struct {
 	Expired                              bool // expires_at <= now(), database clock
 	RedeemedAt, PassExpiresAt, RevokedAt *time.Time
 	RecipientUserID                      *string
+}
+
+const passNewPersonWindow = 7 * 24 * time.Hour
+
+// recipientRefusal runs checks 6–10 in order; "" = passed.
+func recipientRefusal(ctx context.Context, tx *pg.Tx, l passRedeemRow, req passRedeemRequest, maxActive int) (string, error) {
+	// 6: a new person
+	if !req.AccountFirstSeenAt.After(l.CreatedAt.Add(-passNewPersonWindow)) {
+		return "not_new", nil
+	}
+	exists := func(what, q string, args ...interface{}) (bool, error) {
+		var b bool
+		if _, err := tx.QueryOneContext(ctx, pg.Scan(&b), `SELECT EXISTS (`+q+`)`, args...); err != nil {
+			return false, errors.Wrap(err, what)
+		}
+		return b, nil
+	}
+	// 7: one pass per email
+	if b, err := exists("failed to check email uniqueness", `SELECT 1 FROM pass.link WHERE recipient_fp = pass.fp(?)`, req.Email); err != nil || b {
+		return "already_received", err
+	}
+	// 8: Patreon history — a trial, lifetime support or an entitlement, ever
+	const history = `((payload->'data'->'attributes'->>'is_free_trial') = 'true'
+		OR coalesce((payload->'data'->'attributes'->>'campaign_lifetime_support_cents')::numeric, 0) > 0
+		OR coalesce((payload->'data'->'attributes'->>'currently_entitled_amount_cents')::numeric, 0) > 0)`
+	if b, err := exists("failed to check patreon history by email", `SELECT 1 FROM patreon.message
+		WHERE lower(payload->'data'->'attributes'->>'email') = lower(btrim(?)) AND `+history, req.Email); err != nil || b {
+		return "patreon_history", err
+	}
+	if req.PatreonUserID != "" {
+		if b, err := exists("failed to check patreon history by id", `SELECT 1 FROM patreon.message
+			WHERE patreon.message_user_id(payload) = ? AND `+history, req.PatreonUserID); err != nil || b {
+			return "patreon_history", err
+		}
+	}
+	// 9: already holds a tier — against the link's own tier, not the current settings
+	if b, err := exists("failed to check paid tier", `SELECT 1 FROM pass.paid_tier(?, NULLIF(?, ''))`, req.Email, req.PatreonUserID); err != nil || b {
+		return "has_tier", err
+	}
+	var held int
+	if _, err := tx.QueryOneContext(ctx, pg.Scan(&held), `SELECT coalesce(max(tier_id), 0) FROM public.get_member_claims_by_email(?)`, req.Email); err != nil {
+		return "", errors.Wrap(err, "failed to select tier by email")
+	}
+	if held < l.PassTierID && req.PatreonUserID != "" {
+		if _, err := tx.QueryOneContext(ctx, pg.Scan(&held), `SELECT coalesce(max(tier_id), 0) FROM public.get_member_claims_by_patreon_id(?)`, req.PatreonUserID); err != nil {
+			return "", errors.Wrap(err, "failed to select tier by patreon id")
+		}
+	}
+	if held >= l.PassTierID {
+		return "has_tier", nil
+	}
+	// 10: the ceiling of active gifted passes
+	if maxActive > 0 {
+		// ponytail: global lock serialises redeems while a ceiling is set; per-shard counters if redeem rate ever matters
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?, 0)`, passLockKey); err != nil {
+			return "", errors.Wrap(err, "failed to lock the ceiling")
+		}
+		var n int
+		if _, err := tx.QueryOneContext(ctx, pg.Scan(&n), `SELECT count(*) FROM pass.link WHERE redeemed_at IS NOT NULL AND revoked_at IS NULL AND pass_expires_at > now()`); err != nil {
+			return "", errors.Wrap(err, "failed to count active passes")
+		}
+		if n >= maxActive {
+			return "capacity", nil
+		}
+	}
+	return "", nil
 }
 
 var errPassTierMissing = errors.New("tier of the pass link is missing from table tier")
@@ -115,11 +182,24 @@ func (s *Pass) handleRedeem(w http.ResponseWriter, r *http.Request) {
 				return passRefusal("self")
 			}
 		}
+		// 6–10
+		code, err := recipientRefusal(ctx, tx, row, req, s.cfg.MaxActive)
+		if err != nil {
+			return err
+		}
+		if code != "" {
+			return passRefusal(code)
+		}
 		// The term comes from the link, never from the current settings.
 		if _, err := tx.QueryOneContext(ctx, pg.Scan(&exp), `
 			UPDATE pass.link
 			SET redeemed_at = now(), recipient_user_id = ?, recipient_fp = pass.fp(?), pass_expires_at = now() + make_interval(days => pass_days)
 			WHERE link_id = ? RETURNING pass_expires_at`, req.UserID, req.Email, row.LinkID); err != nil {
+			// A concurrent redeem of another link on the same email committed first (check 7 cannot see it).
+			var pe pg.Error
+			if errors.As(err, &pe) && pe.Field('C') == "23505" && pe.Field('n') == "link_recipient_fp_uq" {
+				return passRefusal("already_received")
+			}
 			return errors.Wrap(err, "failed to activate pass link")
 		}
 		activated = true

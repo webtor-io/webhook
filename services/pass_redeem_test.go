@@ -325,3 +325,157 @@ func TestPublishUserUpdatedLogs(t *testing.T) {
 		t.Errorf("patreon entry: %+v", e)
 	}
 }
+
+// storeAttrs stores a Patreon message with data.attributes = attrsJSON; uid "" → no included user.
+func storeAttrs(t *testing.T, db *pg.DB, uid, attrsJSON string) {
+	t.Helper()
+	payload := `{"data":{"attributes":` + attrsJSON + `}}`
+	if uid != "" {
+		payload = `{"data":{"attributes":` + attrsJSON + `},"included":[{"type":"user","id":"` + uid + `"}]}`
+	}
+	if _, err := db.Exec(`INSERT INTO patreon.message (message_id, payload, event) VALUES (gen_random_uuid(), ?, 'members:update')`, payload); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPassRedeemRecipientChecks(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	fresh := func(created time.Time) string { _, code := insertLink(t, db, "patreon:P1", "u1", created); return code }
+	req := func(code, email string) passRedeemRequest { return redeemReq(code, "u5", email) }
+	ok := func(r passRedeemRequest) {
+		t.Helper()
+		if st, resp, reason := redeem(t, p, r); st != 200 || !resp.OK {
+			t.Errorf("%s: %d %+v %q, want ok", r.Email, st, resp, reason)
+		}
+	}
+	// 6
+	code := fresh(time.Now())
+	r := req(code, "new@x")
+	r.AccountFirstSeenAt = time.Now().Add(-7*24*time.Hour - time.Second)
+	wantRedeemRefusal(t, p, r, "not_new")
+	r.AccountFirstSeenAt = time.Now().Add(-6 * 24 * time.Hour)
+	ok(r)
+	// 7
+	if st, resp, _ := redeem(t, p, redeemReq(fresh(time.Now()), "u8", " Dup@X ")); st != 200 || !resp.OK {
+		t.Fatalf("first dup: %d %+v", st, resp)
+	}
+	wantRedeemRefusal(t, p, req(fresh(time.Now()), "dup@x"), "already_received")
+	// 8
+	storeAttrs(t, db, "", `{"email":"h1@x","is_free_trial":true}`)
+	storeAttrs(t, db, "", `{"email":"H2@x","campaign_lifetime_support_cents":200}`)
+	storeAttrs(t, db, "", `{"email":"h3@x","currently_entitled_amount_cents":500}`)
+	storeAttrs(t, db, "P9", `{"email":"other@x","currently_entitled_amount_cents":500}`)
+	storeAttrs(t, db, "", `{"email":"free@x","is_free_trial":false,"campaign_lifetime_support_cents":0,"currently_entitled_amount_cents":0}`)
+	for _, e := range []string{"h1@x", "h2@x", " H3@x "} {
+		wantRedeemRefusal(t, p, req(fresh(time.Now()), e), "patreon_history")
+	}
+	r = req(fresh(time.Now()), "h4@x")
+	r.PatreonUserID = "P9"
+	wantRedeemRefusal(t, p, r, "patreon_history")
+	ok(req(fresh(time.Now()), "free@x"))
+	// 9
+	seedManual(t, db, "man@x", 2, nil)
+	seedManual(t, db, "mb@x", 1, nil)
+	seedCrypto(t, db, "cb@x", 1, time.Now().Add(10*24*time.Hour), "finished")
+	wantRedeemRefusal(t, p, req(fresh(time.Now()), "man@x"), "has_tier")
+	wantRedeemRefusal(t, p, req(fresh(time.Now()), "cb@x"), "has_tier")
+	ok(req(fresh(time.Now()), "mb@x"))
+	seedPatron(t, db, "P3", "gold@x", 3, 10, false)
+	pgold := &Pass{db: db, cfg: PassConfig{Tier: "gold", Days: 14}, publish: func(UserUpdated) {}}
+	gl := mustLink(t, pgold, "u3", "gold@x")
+	seedManual(t, db, "ms@x", 2, nil)
+	ok(req(gl.Code, "ms@x")) // p activates with PASS_TIER silver; the link's own tier is gold
+	// 10
+	pc := &Pass{db: db, cfg: PassConfig{Tier: "silver", Days: 14, MaxActive: 1}, publish: func(UserUpdated) {}}
+	wantRedeemRefusal(t, pc, req(fresh(time.Now()), "cap1@x"), "capacity") // earlier redeems are active
+	for _, c := range []struct{ name, set string }{{"expired", `pass_expires_at = now() - interval '1 hour'`}, {"revoked", `revoked_at = now()`}} {
+		if _, err := db.Exec(`UPDATE pass.link SET ` + c.set + ` WHERE redeemed_at IS NOT NULL`); err != nil {
+			t.Fatal(err)
+		}
+		if st, resp, reason := redeem(t, pc, redeemReq(fresh(time.Now()), "u"+c.name, c.name+"@x")); st != 200 || !resp.OK {
+			t.Errorf("%s: %d %+v %q, want ok", c.name, st, resp, reason)
+		}
+		if _, err := db.Exec(`UPDATE pass.link SET revoked_at = now() WHERE redeemed_at IS NOT NULL`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ok(redeemReq(fresh(time.Now()), "u5", "zero@x")) // maxActive 0: no ceiling
+	// order: the first refusal wins
+	seedManual(t, db, "both@x", 2, nil)
+	r = req(fresh(time.Now()), "both@x")
+	r.AccountFirstSeenAt = time.Now().Add(-30 * 24 * time.Hour)
+	wantRedeemRefusal(t, p, r, "not_new")
+}
+
+func TestPassRedeemSameEmailRace(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	// Deterministic: a pending activation of another link on the same email, uncommitted.
+	// Check 7 cannot see it; the UPDATE waits on the unique index and hits 23505 when it commits.
+	_, a := insertLink(t, db, "patreon:P1", "u1", time.Now())
+	_, b := insertLink(t, db, "patreon:P1", "u1", time.Now())
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	if _, err := tx.Exec(`UPDATE pass.link SET redeemed_at = now(), recipient_user_id = 'u6', recipient_fp = pass.fp('Race@x'),
+		pass_expires_at = now() + interval '14 days' WHERE code = ?`, a); err != nil {
+		t.Fatal(err)
+	}
+	var got redeemTry
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		got.st, got.resp, got.reason, got.err = tryRedeem(p, redeemReq(b, "u7", "race@x "))
+	}()
+	time.Sleep(500 * time.Millisecond) // the redeem is past check 7 and waits on the index
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if got.err != nil || got.st != 200 || got.resp.OK || got.reason != "already_received" {
+		t.Errorf("pending same email: %+v", got)
+	}
+	if n, err := redeemedCount(db, b); err != nil || n != 0 {
+		t.Errorf("loser redeemed rows %d err %v", n, err)
+	}
+	// Plain race, 20 rounds: one ok, one already_received, never a 500.
+	for i := 0; i < 20; i++ {
+		x, y := mustLinkRaw(t, db), mustLinkRaw(t, db)
+		var res [2]redeemTry
+		var wg sync.WaitGroup
+		reqs := []passRedeemRequest{redeemReq(x, "u6", fmt.Sprintf("Race%d@x", i)), redeemReq(y, "u7", fmt.Sprintf("race%d@x ", i))}
+		for j := range reqs {
+			wg.Add(1)
+			go func(j int) {
+				defer wg.Done()
+				res[j].st, res[j].resp, res[j].reason, res[j].err = tryRedeem(p, reqs[j])
+			}(j)
+		}
+		wg.Wait()
+		nOK, nDup := 0, 0
+		for _, r := range res {
+			switch {
+			case r.err != nil || r.st != 200:
+				t.Errorf("round %d: %+v", i, r)
+			case r.resp.OK:
+				nOK++
+			case r.reason == "already_received":
+				nDup++
+			default:
+				t.Errorf("round %d: %+v", i, r)
+			}
+		}
+		if nOK != 1 || nDup != 1 {
+			t.Errorf("round %d: ok=%d dup=%d", i, nOK, nDup)
+		}
+	}
+}
+
+func mustLinkRaw(t *testing.T, db *pg.DB) string {
+	t.Helper()
+	_, code := insertLink(t, db, "patreon:P1", "u1", time.Now())
+	return code
+}
