@@ -350,6 +350,14 @@ func (s *Pass) handleLink(w http.ResponseWriter, r *http.Request) {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?, hashtext(?))`, passLockKey, g.PayerKey); err != nil {
 			return errors.Wrap(err, "failed to lock payer")
 		}
+		// A concurrent PUT of the same link_id may have inserted it while we waited for the lock: a repeat never gets "limit".
+		var n int
+		if _, err := tx.QueryOneContext(ctx, pg.Scan(&n), `SELECT count(*) FROM pass.link WHERE link_id = ?`, id.String()); err != nil {
+			return errors.Wrap(err, "failed to look up pass link")
+		}
+		if n > 0 {
+			return nil
+		}
 		if !g.Unlimited {
 			used, err := passUsed(ctx, tx, g.PayerKey)
 			if err != nil {

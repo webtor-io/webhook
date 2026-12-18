@@ -480,23 +480,35 @@ func TestNewPassCode(t *testing.T) {
 	}
 }
 
-// createLink issues a link through the handler; l is zero unless ok.
-func createLink(t *testing.T, p *Pass, linkID, userID, email, pid string) (status int, ok bool, reason string, l passLink) {
-	t.Helper()
+// tryLink is goroutine-safe: it never touches t.
+func tryLink(p *Pass, linkID, userID, email, pid string) (status int, ok bool, reason string, l passLink, err error) {
 	body, _ := json.Marshal(passUserRequest{UserID: userID, Email: email, PatreonUserID: pid})
-	status, out := passDo(t, p, "PUT", "/pass/link/"+linkID, string(body))
-	if status != 200 {
-		return status, false, "", l
+	web := &Web{handler: http.NewServeMux()}
+	p.RegisterHandlers(web)
+	rec := httptest.NewRecorder()
+	web.handler.ServeHTTP(rec, httptest.NewRequest("PUT", "/pass/link/"+linkID, strings.NewReader(string(body))))
+	if rec.Code != 200 {
+		return rec.Code, false, "", l, nil
 	}
 	var r struct {
 		OK     bool     `json:"ok"`
 		Reason string   `json:"reason"`
 		Link   passLink `json:"link"`
 	}
-	if err := json.Unmarshal(out, &r); err != nil {
-		t.Fatalf("%v: %s", err, out)
+	if err := json.Unmarshal(rec.Body.Bytes(), &r); err != nil {
+		return 200, false, "", l, err
 	}
-	return status, r.OK, r.Reason, r.Link
+	return 200, r.OK, r.Reason, r.Link, nil
+}
+
+// createLink issues a link through the handler; l is zero unless ok.
+func createLink(t *testing.T, p *Pass, linkID, userID, email, pid string) (status int, ok bool, reason string, l passLink) {
+	t.Helper()
+	status, ok, reason, l, err := tryLink(p, linkID, userID, email, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return
 }
 
 func newLinkID() string { return uuid.NewV4().String() }
@@ -684,8 +696,10 @@ func TestPassCreateLinkConcurrentLimit(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			st, ok, reason, _ := createLink(t, p, newLinkID(), "u1", "a@x", "")
+			st, ok, reason, _, err := tryLink(p, newLinkID(), "u1", "a@x", "")
 			switch {
+			case err != nil:
+				res[i] = err.Error()
 			case st == 200 && ok:
 				res[i] = "ok"
 			case st == 200:
@@ -702,5 +716,88 @@ func TestPassCreateLinkConcurrentLimit(t *testing.T) {
 	}
 	if n["ok"] != 3 || n["limit"] != 1 {
 		t.Errorf("results: %v, want 3 ok and 1 limit", n)
+	}
+}
+
+type linkTry struct {
+	st   int
+	ok   bool
+	l    passLink
+	err  error
+	user string
+}
+
+// racePut fires PUTs of one link_id at once.
+// If hold is not nil it is called after the requests started, to release them (see holdPayerLock).
+func racePut(p *Pass, id string, hold func(), users ...string) []linkTry {
+	out := make([]linkTry, len(users))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, u := range users {
+		wg.Add(1)
+		go func(i int, u string) {
+			defer wg.Done()
+			<-start
+			out[i].user = u
+			out[i].st, out[i].ok, _, out[i].l, out[i].err = tryLink(p, id, u, "a@x", "")
+		}(i, u)
+	}
+	close(start)
+	if hold != nil {
+		hold()
+	}
+	wg.Wait()
+	return out
+}
+
+// A double submit at limit-1: both answers are the link, never "limit".
+func TestPassCreateLinkConcurrentRepeat(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	mustLink(t, p, "u1", "a@x")
+	mustLink(t, p, "u1", "a@x")
+	id := newLinkID()
+	// Hold the payer lock so that both requests pass the early existence check and queue on the lock.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(?, hashtext('patreon:P1'))`, passLockKey); err != nil {
+		t.Fatal(err)
+	}
+	res := racePut(p, id, func() { time.Sleep(500 * time.Millisecond); tx.Commit() }, "u1", "u1")
+	for _, r := range res {
+		if r.err != nil || r.st != 200 || !r.ok || r.l.Code != res[0].l.Code || r.l.Code == "" {
+			t.Errorf("repeat: %+v", r)
+		}
+	}
+	var n int
+	db.QueryOne(pg.Scan(&n), `SELECT count(*) FROM pass.link WHERE link_id = ?`, id)
+	if n != 1 {
+		t.Errorf("rows=%d, want 1", n)
+	}
+}
+
+func TestPassCreateLinkConcurrentOtherUser(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	id := newLinkID()
+	res := racePut(p, id, nil, "u1", "u2")
+	n200, n400 := 0, 0
+	for _, r := range res {
+		switch {
+		case r.err != nil:
+			t.Error(r.err)
+		case r.st == 200 && r.ok:
+			n200++
+		case r.st == 400:
+			n400++
+		default:
+			t.Errorf("unexpected: %+v", r)
+		}
+	}
+	if n200 != 1 || n400 != 1 {
+		t.Errorf("200=%d 400=%d, want 1 and 1", n200, n400)
 	}
 }
