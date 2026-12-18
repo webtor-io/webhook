@@ -78,7 +78,7 @@ func serve(c *cli.Context) error {
 	// path whitelist is what keeps these routes off the internet)
 	invoice := s.NewInvoice(db, map[string]s.InvoiceProvider{
 		"nowpayments": np,
-	})
+	}, passCfg)
 	invoice.RegisterHandlers(web)
 
 	// Friends Pass API (same cluster-only rule as the invoice API; PASS_TIER unset → 503)

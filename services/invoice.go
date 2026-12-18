@@ -38,12 +38,14 @@ type InvoiceProvider interface {
 type Invoice struct {
 	db        *cs.PG
 	providers map[string]InvoiceProvider
+	pass      PassConfig
 }
 
-func NewInvoice(db *cs.PG, providers map[string]InvoiceProvider) *Invoice {
+func NewInvoice(db *cs.PG, providers map[string]InvoiceProvider, pass PassConfig) *Invoice {
 	return &Invoice{
 		db:        db,
 		providers: providers,
+		pass:      pass,
 	}
 }
 
@@ -265,13 +267,38 @@ func (s *Invoice) handleList(w http.ResponseWriter, r *http.Request) {
 
 // listPricesResponse is the storefront catalog: the plans on sale (prices),
 // what each tier grants (tiers) and the discount codes the provider honours
-// right now (discounts). Tier facts are listed once per tier rather than on
+// right now (discounts), plus the current Friends Pass gift (friends_pass). Tier facts are listed once per tier rather than on
 // every price row, and include tiers with no price — free is what a free user
 // is offered an upgrade from.
 type listPricesResponse struct {
 	Prices    []priceItem    `json:"prices"`
 	Tiers     []tierItem     `json:"tiers"`
 	Discounts []discountItem `json:"discounts"`
+	// FriendsPass is the gift a giver can hand out now; absent when there is none.
+	FriendsPass *friendsPassItem `json:"friends_pass,omitempty"`
+}
+
+// friendsPassItem is the current Friends Pass offer: the gift tier and term.
+type friendsPassItem struct {
+	TierID   int    `json:"tier_id"`
+	TierName string `json:"tier_name"`
+	Days     int    `json:"days"`
+}
+
+// friendsPassOffer quotes PASS_TIER/PASS_DAYS from the tiers already read for
+// the catalog (no extra query). nil when passes are off or PASS_TIER is not a
+// paid tier in table tier (the latter is logged).
+func friendsPassOffer(cfg PassConfig, tiers []tierItem) *friendsPassItem {
+	if !cfg.Enabled() {
+		return nil
+	}
+	for _, t := range tiers {
+		if t.Name == cfg.Tier && t.TierID > 0 {
+			return &friendsPassItem{TierID: t.TierID, TierName: t.Name, Days: cfg.Days}
+		}
+	}
+	log.WithField("pass_tier", cfg.Tier).Warn("PASS_TIER is not a paid tier in table tier: /prices has no friends_pass")
+	return nil
 }
 
 type priceItem struct {
@@ -352,13 +379,15 @@ func (s *Invoice) handlePrices(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, newListPricesResponse(prices, tiers, discounts))
+	writeJSON(w, newListPricesResponse(prices, tiers, discounts, friendsPassOffer(s.pass, tiers)))
 }
 
 // newListPricesResponse keeps every list a JSON array even when empty: a
 // consumer reads a missing key as "this webhook predates that part of the
-// catalog", so an empty table must not look like that.
-func newListPricesResponse(prices []priceItem, tiers []tierItem, discounts []discountItem) listPricesResponse {
+// catalog", so an empty table must not look like that. friends_pass is the
+// exception: a missing key means either a webhook older than passes or no
+// offer (PASS_TIER unset, or not a paid tier in table tier).
+func newListPricesResponse(prices []priceItem, tiers []tierItem, discounts []discountItem, fp *friendsPassItem) listPricesResponse {
 	if prices == nil {
 		prices = []priceItem{}
 	}
@@ -368,7 +397,7 @@ func newListPricesResponse(prices []priceItem, tiers []tierItem, discounts []dis
 	if discounts == nil {
 		discounts = []discountItem{}
 	}
-	return listPricesResponse{Prices: prices, Tiers: tiers, Discounts: discounts}
+	return listPricesResponse{Prices: prices, Tiers: tiers, Discounts: discounts, FriendsPass: fp}
 }
 
 // tierName resolves the display name from the manually-managed tier table;
