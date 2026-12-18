@@ -114,8 +114,14 @@ BEGIN
         EXECUTE 'ALTER FUNCTION pass.payer_paid_tier(text) OWNER TO webhook';
         EXECUTE 'ALTER FUNCTION pass.giver_tier(text, text) OWNER TO webhook';
     END IF;
+    -- Every column of pass.link but code: the code of a live link is the gift
+    -- itself, and no reader under this role needs it. REVOKE first, so that a
+    -- table-wide grant from default privileges does not cover code.
     IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'openclaw_ro') THEN
         EXECUTE 'GRANT USAGE ON SCHEMA pass TO openclaw_ro';
-        EXECUTE 'GRANT SELECT ON pass.link TO openclaw_ro';
+        EXECUTE 'REVOKE ALL ON pass.link FROM openclaw_ro';
+        EXECUTE 'GRANT SELECT (link_id, giver_payer_key, giver_user_id, giver_tier_id, pass_tier_id, pass_days,
+            created_at, expires_at, redeemed_at, recipient_user_id, recipient_fp, pass_expires_at, revoked_at,
+            end_announced_at) ON pass.link TO openclaw_ro';
     END IF;
 END $$;

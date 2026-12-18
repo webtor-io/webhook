@@ -154,6 +154,71 @@ func TestPassMigrationWithoutManualTables(t *testing.T) {
 	}
 }
 
+// §6.1 «Права»: openclaw_ro reads every column of pass.link but code, also when
+// default privileges hand it new tables whole. Roles are cluster-wide: the role
+// is created only when missing, and the default privileges are taken back.
+func TestPassMigrationReadOnlyRoleWithoutCode(t *testing.T) {
+	db := testDB(t)
+	for _, q := range []string{
+		`DROP SCHEMA IF EXISTS pass CASCADE`,
+		`DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'openclaw_ro') THEN CREATE ROLE openclaw_ro; END IF; END $$`,
+		`ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO openclaw_ro`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%v: %s", err, q)
+		}
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec(`ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM openclaw_ro`); err != nil {
+			t.Error(err)
+		}
+	})
+	migrate(t, db)
+
+	var cols []struct {
+		Name string
+		Can  bool
+	}
+	if _, err := db.Query(&cols, `SELECT column_name AS name, has_column_privilege('openclaw_ro', 'pass.link', column_name, 'SELECT') AS can
+		FROM information_schema.columns WHERE table_schema = 'pass' AND table_name = 'link' ORDER BY ordinal_position`); err != nil {
+		t.Fatal(err)
+	}
+	if len(cols) < 2 {
+		t.Fatalf("columns of pass.link: %+v", cols)
+	}
+	for _, c := range cols {
+		if want := c.Name != "code"; c.Can != want {
+			t.Errorf("openclaw_ro SELECT on pass.link.%s = %v, want %v", c.Name, c.Can, want)
+		}
+	}
+
+	asRO := func(q string) error {
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`SET LOCAL ROLE openclaw_ro`); err != nil {
+			t.Fatal(err)
+		}
+		_, err = tx.Exec(q)
+		return err
+	}
+	for _, q := range []string{
+		`SELECT count(*) FROM pass.link`,
+		`SELECT recipient_user_id, redeemed_at, pass_expires_at, revoked_at FROM pass.link WHERE recipient_fp = pass.fp('a@example.com')`,
+	} {
+		if err := asRO(q); err != nil {
+			t.Errorf("as openclaw_ro: %v: %s", err, q)
+		}
+	}
+	for _, q := range []string{`SELECT code FROM pass.link`, `SELECT * FROM pass.link`} {
+		if err := asRO(q); err == nil || !strings.Contains(err.Error(), "permission denied") {
+			t.Errorf("as openclaw_ro: want permission denied, got %v: %s", err, q)
+		}
+	}
+}
+
 func TestPassFP(t *testing.T) {
 	db := passTestDB(t)
 	want := sha256.Sum256([]byte("a@example.com"))
