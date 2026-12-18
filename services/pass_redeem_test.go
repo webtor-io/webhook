@@ -221,6 +221,24 @@ func TestPassRedeemRefusals(t *testing.T) {
 	}
 }
 
+// check 4 for a manual giver: its manual.member row must still be active.
+func TestPassRedeemManualGiver(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedManual(t, db, "mg@x", 3, nil)
+	l := mustLink(t, p, "ug", "mg@x")
+	if st, r, reason := redeem(t, p, redeemReq(l.Code, "u2", "f@x")); st != 200 || !r.OK {
+		t.Fatalf("manual gold giver: %d %+v %q", st, r, reason)
+	}
+	l = mustLink(t, p, "ug", "mg@x")
+	if _, err := db.Exec(`UPDATE manual.member SET expire_at = now() - interval '1 hour' WHERE email = 'mg@x'`); err != nil {
+		t.Fatal(err)
+	}
+	wantRedeemRefusal(t, p, redeemReq(l.Code, "u3", "f3@x"), "giver_not_paying")
+	if n, err := redeemedCount(db, l.Code); err != nil || n != 0 {
+		t.Errorf("redeemed rows %d err %v, want 0", n, err)
+	}
+}
+
 func TestPassRedeemUsesLinkTerm(t *testing.T) {
 	p, db, _ := newTestPass(t, testPassCfg)
 	seedPatron(t, db, "P1", "a@x", 2, 5, false)

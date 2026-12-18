@@ -111,12 +111,13 @@ func passTierID(ctx context.Context, db orm.DB, name string) (int, error) {
 	return id, errors.Wrap(err, "failed to resolve pass tier")
 }
 
-// passMonthlyLimit: links per UTC month by the giver's tier name.
+// passMonthlyLimit: links per UTC month by the giver's tier name. sparkling is a
+// manual-only tier above gold; it gives as gold.
 func passMonthlyLimit(tierName string) int {
 	switch tierName {
 	case "silver":
 		return 3
-	case "gold":
+	case "gold", "sparkling":
 		return 5
 	}
 	return 0

@@ -95,8 +95,21 @@ Empty `NOWPAYMENTS_API_KEY` disables invoice creation at the provider.
 
 ### Friends Pass API (cluster-internal, no auth)
 
-A paying member gives a link; the recipient redeems it for a time-limited
+A giver gives a link; the recipient redeems it for a time-limited
 membership on the gift tier. Called by web-ui only.
+
+Who may give: anyone who holds Silver or higher now — a payer (Patreon or
+crypto) or a row in `manual.member`; Bronze never gives. Rows with an
+`.invalid` email are test givers without a limit. Links per UTC calendar
+month: silver 3, gold 5, sparkling 5 (a manual-only tier above gold, gives as
+gold). The limit belongs to the payer key the link is stored under:
+`patreon:<user_id>`, `email:<hex fp>` (crypto, or a patron without a Patreon
+id), `manual:<hex fp>` (one `manual.member` row) and `tech:<hex fp>`
+(`.invalid`). With several sources the highest tier wins, on a tie a paid
+source. At redeem the source behind the key must still hold the link's tier
+(`giver_not_paying` otherwise). Metrics: `manual:` is a separate source —
+its recipients count, its givers are not payers; `tech:` is excluded
+everywhere.
 
 - `POST /pass/giver` — what the giver may do and their links
 - `PUT /pass/link/{link_id}` — create a link (idempotent per caller-supplied uuid)
@@ -124,6 +137,7 @@ The tier and term are stored on the link when it is created, so changing the
 settings never alters links already given.
 
 Never run `migrate down` past 9 in production: `9_pass.tx.down.sql` drops schema `pass` — every link, every active pass and the one-gift-per-email history. Roll back by image (the schema stays) and stop gifts with the kill switch.
+Down of 10 (`10_pass_manual_givers`) is safe — it only restores 9's functions — but links under `manual:` keys then fail check 4 (`giver_not_paying`) until it is up again.
 
 A refusal is HTTP 200 `{"ok":false,"reason":"<code>"}`. Codes: `not_paying`,
 `limit` (link creation); `not_found`, `expired`, `used`, `giver_not_paying`,
