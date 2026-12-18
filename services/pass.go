@@ -86,6 +86,8 @@ func NewPass(db *cs.PG, nats *cs.NATS, cfg PassConfig) *Pass {
 func (s *Pass) RegisterHandlers(web *Web) {
 	web.RegisterProvider("POST /pass/giver", s.gate(s.handleGiver))
 	web.RegisterProvider("PUT /pass/link/{link_id}", s.gate(s.handleLink))
+	web.RegisterProvider("POST /pass/peek", s.gate(s.handlePeek))
+	web.RegisterProvider("POST /pass/ending", s.gate(s.handleEnding))
 }
 
 func (s *Pass) gate(h http.HandlerFunc) http.HandlerFunc {
@@ -146,13 +148,16 @@ type passGiverResponse struct {
 	Links     []passLink `json:"links"`
 }
 
+// passStateSQL derives a link's state; shared by the giver's list and peek so they cannot drift.
+const passStateSQL = `CASE WHEN l.revoked_at IS NOT NULL THEN 'revoked'
+	            WHEN l.redeemed_at IS NOT NULL THEN 'redeemed'
+	            WHEN l.expires_at <= now() THEN 'expired'
+	            ELSE 'active' END`
+
 const selectPassLinksSQL = `
 	SELECT l.link_id::text AS link_id,
 	       CASE WHEN l.revoked_at IS NULL AND l.redeemed_at IS NULL AND l.expires_at > now() THEN l.code ELSE '' END AS code,
-	       CASE WHEN l.revoked_at IS NOT NULL THEN 'revoked'
-	            WHEN l.redeemed_at IS NOT NULL THEN 'redeemed'
-	            WHEN l.expires_at <= now() THEN 'expired'
-	            ELSE 'active' END AS state,
+	       ` + passStateSQL + ` AS state,
 	       l.pass_tier_id AS tier_id, COALESCE(t.name, '') AS tier_name, l.pass_days AS days,
 	       l.created_at, l.expires_at, l.redeemed_at
 	FROM pass.link l
@@ -403,4 +408,109 @@ func (s *Pass) writeLink(w http.ResponseWriter, ctx context.Context, id string, 
 		return
 	}
 	writeJSON(w, passLinkResponse{OK: true, Link: &links[0]})
+}
+
+type passPeekRequest struct {
+	Code   string `json:"code"`
+	UserID string `json:"user_id"`
+}
+
+type passPeekResponse struct {
+	OK            bool       `json:"ok"`
+	State         string     `json:"state"`
+	ExpiresAt     time.Time  `json:"expires_at"`
+	TierID        int        `json:"tier_id"`
+	TierName      string     `json:"tier_name"`
+	Days          int        `json:"days"`
+	Mine          bool       `json:"mine"`
+	PassExpiresAt *time.Time `json:"pass_expires_at"`
+}
+
+// normalizePassCode is shared by peek and redeem: codes are matched upper-case, without padding spaces.
+func normalizePassCode(s string) string { return strings.ToUpper(strings.TrimSpace(s)) }
+
+// handlePeek reports a link's state and its own tier/term. It never reveals whether the giver still pays.
+func (s *Pass) handlePeek(w http.ResponseWriter, r *http.Request) {
+	var req passPeekRequest
+	code := ""
+	if json.NewDecoder(r.Body).Decode(&req) == nil {
+		code = normalizePassCode(req.Code)
+	}
+	if code == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	var rows []struct {
+		State           string
+		ExpiresAt       time.Time
+		TierID          int
+		TierName        *string
+		Days            int
+		RecipientUserID string
+		PassExpiresAt   *time.Time
+	}
+	_, err := s.db.QueryContext(r.Context(), &rows, `
+		SELECT `+passStateSQL+` AS state, l.expires_at, l.pass_tier_id AS tier_id, t.name AS tier_name,
+		       l.pass_days AS days, COALESCE(l.recipient_user_id, '') AS recipient_user_id, l.pass_expires_at
+		FROM pass.link l
+		LEFT JOIN tier t ON t.tier_id = l.pass_tier_id
+		WHERE l.code = ?`, code)
+	if err != nil {
+		log.WithError(err).Error("pass peek")
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if len(rows) == 0 {
+		writePassRefusal(w, "not_found")
+		return
+	}
+	l := rows[0]
+	if l.TierName == nil {
+		log.WithField("tier_id", l.TierID).Error("pass peek: link tier has no row in tier")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	resp := passPeekResponse{OK: true, State: l.State, ExpiresAt: l.ExpiresAt, TierID: l.TierID, TierName: *l.TierName, Days: l.Days}
+	if l.State == "redeemed" && req.UserID != "" && l.RecipientUserID == req.UserID {
+		resp.Mine = true
+		resp.PassExpiresAt = l.PassExpiresAt
+	}
+	writeJSON(w, resp)
+}
+
+type passEndingRequest struct {
+	From time.Time `json:"from"`
+	To   time.Time `json:"to"`
+}
+
+type passEndingResponse struct {
+	Passes []passEnding `json:"passes"`
+}
+
+type passEnding struct {
+	RecipientUserID string    `json:"recipient_user_id"`
+	PassExpiresAt   time.Time `json:"pass_expires_at"`
+	TierName        string    `json:"tier_name"`
+}
+
+// handleEnding lists redeemed, unrevoked passes whose term ends in [from, to).
+func (s *Pass) handleEnding(w http.ResponseWriter, r *http.Request) {
+	var req passEndingRequest
+	if json.NewDecoder(r.Body).Decode(&req) != nil || req.From.IsZero() || !req.To.After(req.From) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	resp := passEndingResponse{Passes: []passEnding{}}
+	_, err := s.db.QueryContext(r.Context(), &resp.Passes, `
+		SELECT l.recipient_user_id, l.pass_expires_at, COALESCE(t.name, '') AS tier_name
+		FROM pass.link l
+		LEFT JOIN tier t ON t.tier_id = l.pass_tier_id
+		WHERE l.redeemed_at IS NOT NULL AND l.revoked_at IS NULL AND l.pass_expires_at >= ? AND l.pass_expires_at < ?
+		ORDER BY l.pass_expires_at, l.link_id`, req.From, req.To)
+	if err != nil {
+		log.WithError(err).Error("pass ending")
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, resp)
 }

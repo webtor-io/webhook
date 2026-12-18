@@ -342,7 +342,9 @@ func TestPassTransport(t *testing.T) {
 	routes := []struct{ method, path, body string }{
 		{"POST", "/pass/giver", `{"user_id":"u1","email":"a@x"}`},
 		{"PUT", "/pass/link/" + uuid.NewV4().String(), `{"user_id":"u1","email":"a@x"}`},
-		// tasks 5-6 add the rows of their handlers
+		{"POST", "/pass/peek", `{"code":"X"}`},
+		{"POST", "/pass/ending", `{"from":"2027-01-01T00:00:00Z","to":"2027-01-02T00:00:00Z"}`},
+		// task 6 adds the row of redeem
 	}
 	for _, r := range routes {
 		if c, _ := passDo(t, &Pass{cfg: PassConfig{}}, r.method, r.path, r.body); c != 503 {
@@ -356,6 +358,18 @@ func TestPassTransport(t *testing.T) {
 	for _, b := range []string{`{"user_id":"u1"}`, `{"email":"a@x"}`, `{"user_id":"","email":"a@x"}`} {
 		if c, _ := passDo(t, p, "POST", "/pass/giver", b); c != 400 {
 			t.Errorf("giver %s: %d, want 400", b, c)
+		}
+	}
+	for path, bodies := range map[string][]string{
+		"/pass/peek": {`{}`, `{"code":"  "}`},
+		"/pass/ending": {`{}`, `{"to":"2027-01-02T00:00:00Z"}`,
+			`{"from":"2027-01-02T00:00:00Z","to":"2027-01-02T00:00:00Z"}`,
+			`{"from":"2027-01-02T00:00:00Z","to":"2027-01-01T00:00:00Z"}`},
+	} {
+		for _, b := range bodies {
+			if c, _ := passDo(t, p, "POST", path, b); c != 400 {
+				t.Errorf("%s %s: %d, want 400", path, b, c)
+			}
 		}
 	}
 }
@@ -799,5 +813,136 @@ func TestPassCreateLinkConcurrentOtherUser(t *testing.T) {
 	}
 	if n200 != 1 || n400 != 1 {
 		t.Errorf("200=%d 400=%d, want 1 and 1", n200, n400)
+	}
+}
+
+func peek(t *testing.T, p *Pass, code, userID string) (status int, r passPeekResponse, reason string) {
+	t.Helper()
+	body, _ := json.Marshal(passPeekRequest{Code: code, UserID: userID})
+	status, out := passDo(t, p, "POST", "/pass/peek", string(body))
+	if status != 200 {
+		return
+	}
+	var refusal struct{ Reason string }
+	if err := json.Unmarshal(out, &refusal); err != nil {
+		t.Fatal(err)
+	}
+	reason = refusal.Reason
+	if err := json.Unmarshal(out, &r); err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+func TestPassPeek(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	l := mustLink(t, p, "u1", "a@x")
+	st, r, _ := peek(t, p, l.Code, "")
+	if st != 200 || !r.OK || r.State != "active" || r.TierID != 2 || r.TierName != "silver" || r.Days != 14 ||
+		!r.ExpiresAt.Equal(l.ExpiresAt) || r.Mine || r.PassExpiresAt != nil {
+		t.Fatalf("active: %d %+v", st, r)
+	}
+	if _, r, _ := peek(t, p, "  "+strings.ToLower(l.Code)+" ", ""); !r.OK || r.State != "active" {
+		t.Errorf("lowercase: %+v", r)
+	}
+	if st, r, reason := peek(t, p, "AAAAAAAAAAAAAAAAAAAAAAAAAA", ""); st != 200 || r.OK || reason != "not_found" {
+		t.Errorf("unknown: %d %+v %q", st, r, reason)
+	}
+	exec := func(q string) {
+		t.Helper()
+		if _, err := db.Exec(q, l.LinkID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := func(user string) passPeekResponse {
+		t.Helper()
+		_, r, _ := peek(t, p, l.Code, user)
+		if !r.OK {
+			t.Fatalf("not ok: %+v", r)
+		}
+		return r
+	}
+	exec(`UPDATE pass.link SET revoked_at = now() WHERE link_id = ?`)
+	if r := state(""); r.State != "revoked" {
+		t.Errorf("revoked: %+v", r)
+	}
+	exec(`UPDATE pass.link SET revoked_at = NULL, expires_at = now() - interval '1 second' WHERE link_id = ?`)
+	if r := state(""); r.State != "expired" {
+		t.Errorf("expired: %+v", r)
+	}
+	exec(`UPDATE pass.link SET expires_at = now() + interval '1 day', redeemed_at = now(), recipient_user_id = 'u9',
+		recipient_fp = convert_to('fp9', 'UTF8'), pass_expires_at = date_trunc('second', now() + interval '14 days') WHERE link_id = ?`)
+	var stored time.Time
+	db.QueryOne(pg.Scan(&stored), `SELECT pass_expires_at FROM pass.link WHERE link_id = ?`, l.LinkID)
+	if r := state("u8"); r.State != "redeemed" || r.Mine || r.PassExpiresAt != nil {
+		t.Errorf("redeemed, other user: %+v", r)
+	}
+	if r := state(""); r.State != "redeemed" || r.Mine || r.PassExpiresAt != nil {
+		t.Errorf("redeemed, anonymous: %+v", r)
+	}
+	if r := state("u9"); !r.Mine || r.PassExpiresAt == nil || !r.PassExpiresAt.Equal(stored) {
+		t.Errorf("redeemed, recipient: %+v", r)
+	}
+
+	// the giver stopping payment is not revealed
+	l = mustLink(t, p, "u1", "a@x")
+	if _, err := db.Exec(`DELETE FROM patreon."member" WHERE user_id = 'P1'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, r, _ := peek(t, p, l.Code, ""); r.State != "active" {
+		t.Errorf("giver stopped paying: %+v", r)
+	}
+	// the link's own terms, not the current settings
+	p2 := &Pass{db: db, cfg: PassConfig{Tier: "gold", Days: 7}, publish: func(UserUpdated) {}}
+	if _, r, _ := peek(t, p2, l.Code, ""); r.TierID != 2 || r.Days != 14 || r.TierName != "silver" {
+		t.Errorf("under new settings: %+v", r)
+	}
+	exec(`UPDATE pass.link SET pass_tier_id = 7 WHERE link_id = ?`)
+	if st, _, _ := peek(t, p, l.Code, ""); st != 503 {
+		t.Errorf("unknown tier: %d, want 503", st)
+	}
+}
+
+func TestPassEnding(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	from := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	to := from.Add(24 * time.Hour)
+	redeem := func(who string, at time.Time, revoked bool) {
+		t.Helper()
+		_, code := insertLink(t, db, "patreon:PE", "ue", time.Now())
+		if _, err := db.Exec(`UPDATE pass.link SET redeemed_at = now(), recipient_user_id = ?0, recipient_fp = convert_to(?0, 'UTF8'),
+			pass_expires_at = ?1, revoked_at = CASE WHEN ?2 THEN now() END WHERE code = ?3`, who, at, revoked, code); err != nil {
+			t.Fatal(err)
+		}
+	}
+	redeem("before", from.Add(-time.Second), false)
+	redeem("at-from", from, false)
+	redeem("last", to.Add(-time.Second), false)
+	redeem("at-to", to, false)
+	redeem("revoked", from.Add(time.Hour), true)
+	insertLink(t, db, "patreon:PE", "ue", time.Now())
+
+	call := func(f, t2 time.Time) (string, passEndingResponse) {
+		t.Helper()
+		body, _ := json.Marshal(passEndingRequest{From: f, To: t2})
+		st, out := passDo(t, p, "POST", "/pass/ending", string(body))
+		if st != 200 {
+			t.Fatalf("ending: %d %s", st, out)
+		}
+		var r passEndingResponse
+		if err := json.Unmarshal(out, &r); err != nil {
+			t.Fatal(err)
+		}
+		return string(out), r
+	}
+	_, r := call(from, to)
+	want := []passEnding{{"at-from", from, "silver"}, {"last", to.Add(-time.Second), "silver"}}
+	if len(r.Passes) != 2 || r.Passes[0].RecipientUserID != want[0].RecipientUserID || !r.Passes[0].PassExpiresAt.Equal(from) ||
+		r.Passes[1].RecipientUserID != "last" || r.Passes[0].TierName != "silver" || r.Passes[1].TierName != "silver" {
+		t.Errorf("passes: %+v, want %+v", r.Passes, want)
+	}
+	if raw, _ := call(to.Add(48*time.Hour), to.Add(72*time.Hour)); !strings.Contains(raw, `"passes":[]`) {
+		t.Errorf("empty window: %s", raw)
 	}
 }
