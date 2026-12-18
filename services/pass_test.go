@@ -10,12 +10,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-pg/pg/v10"
+	uuid "github.com/satori/go.uuid"
 )
 
 func TestNewPassConfig(t *testing.T) {
@@ -339,7 +341,8 @@ func giver(t *testing.T, p *Pass, userID, email, pid string) passGiverResponse {
 func TestPassTransport(t *testing.T) {
 	routes := []struct{ method, path, body string }{
 		{"POST", "/pass/giver", `{"user_id":"u1","email":"a@x"}`},
-		// tasks 4-6 add the rows of their handlers
+		{"PUT", "/pass/link/" + uuid.NewV4().String(), `{"user_id":"u1","email":"a@x"}`},
+		// tasks 5-6 add the rows of their handlers
 	}
 	for _, r := range routes {
 		if c, _ := passDo(t, &Pass{cfg: PassConfig{}}, r.method, r.path, r.body); c != 503 {
@@ -461,5 +464,243 @@ func TestPassGiverLinks(t *testing.T) {
 	insertLink(t, db, "patreon:P4", "u4", time.Now())
 	if u := giver(t, p, "u4", "d@x", "").Used; u != 1 {
 		t.Errorf("used: %d, want 1", u)
+	}
+}
+
+var passCodeRE = regexp.MustCompile(`^[A-Z2-7]{26}$`)
+
+func TestNewPassCode(t *testing.T) {
+	a, err := newPassCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := newPassCode()
+	if !passCodeRE.MatchString(a) || !passCodeRE.MatchString(b) || a == b {
+		t.Errorf("codes %q %q", a, b)
+	}
+}
+
+// createLink issues a link through the handler; l is zero unless ok.
+func createLink(t *testing.T, p *Pass, linkID, userID, email, pid string) (status int, ok bool, reason string, l passLink) {
+	t.Helper()
+	body, _ := json.Marshal(passUserRequest{UserID: userID, Email: email, PatreonUserID: pid})
+	status, out := passDo(t, p, "PUT", "/pass/link/"+linkID, string(body))
+	if status != 200 {
+		return status, false, "", l
+	}
+	var r struct {
+		OK     bool     `json:"ok"`
+		Reason string   `json:"reason"`
+		Link   passLink `json:"link"`
+	}
+	if err := json.Unmarshal(out, &r); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	return status, r.OK, r.Reason, r.Link
+}
+
+func newLinkID() string { return uuid.NewV4().String() }
+
+// mustLink creates a fresh link and requires ok.
+func mustLink(t *testing.T, p *Pass, userID, email string) passLink {
+	t.Helper()
+	st, ok, reason, l := createLink(t, p, newLinkID(), userID, email, "")
+	if st != 200 || !ok {
+		t.Fatalf("%s: %d ok=%v reason=%q", email, st, ok, reason)
+	}
+	return l
+}
+
+func wantRefusal(t *testing.T, p *Pass, userID, email, reason string) {
+	t.Helper()
+	st, ok, got, _ := createLink(t, p, newLinkID(), userID, email, "")
+	if st != 200 || ok || got != reason {
+		t.Errorf("%s: %d ok=%v reason=%q, want refusal %q", email, st, ok, got, reason)
+	}
+}
+
+func TestPassCreateLink(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	id := newLinkID()
+	st, ok, _, l := createLink(t, p, id, "u1", "a@x", "")
+	if st != 200 || !ok || l.LinkID != id || l.State != "active" || !passCodeRE.MatchString(l.Code) ||
+		l.TierID != 2 || l.TierName != "silver" || l.Days != 14 || !l.ExpiresAt.Equal(l.CreatedAt.Add(30*24*time.Hour)) {
+		t.Fatalf("created: %d %v %+v", st, ok, l)
+	}
+	var row struct {
+		PayerKey, UserID          string
+		GiverTier, PassTier, Days int
+	}
+	if _, err := db.QueryOne(&row, `SELECT giver_payer_key AS payer_key, giver_user_id AS user_id, giver_tier_id AS giver_tier,
+		pass_tier_id AS pass_tier, pass_days AS days FROM pass.link WHERE link_id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+	if row.PayerKey != "patreon:P1" || row.UserID != "u1" || row.GiverTier != 2 || row.PassTier != 2 || row.Days != 14 {
+		t.Errorf("row: %+v", row)
+	}
+	if st, _, _, _ := createLink(t, p, id, "u2", "a@x", ""); st != 400 {
+		t.Errorf("other user, same id: %d, want 400", st)
+	}
+	if st, _, _, _ := createLink(t, p, "not-a-uuid", "u1", "a@x", ""); st != 400 {
+		t.Errorf("bad uuid: %d, want 400", st)
+	}
+	if st, _ := passDo(t, p, "PUT", "/pass/link/"+newLinkID(), `{"user_id":"u1"}`); st != 400 {
+		t.Errorf("no email: %d, want 400", st)
+	}
+
+	seedPatron(t, db, "PB", "b@x", 1, 2, false)
+	wantRefusal(t, p, "ub", "b@x", "not_paying")
+	wantRefusal(t, p, "un", "nobody@x", "not_paying")
+	gold := &Pass{db: db, cfg: PassConfig{Tier: "gold", Days: 14}, publish: func(UserUpdated) {}}
+	if st, ok, reason, _ := createLink(t, gold, newLinkID(), "u1", "a@x", ""); st != 200 || ok || reason != "not_paying" {
+		t.Errorf("silver payer, gold pass: %d %v %q", st, ok, reason)
+	}
+	for _, tier := range []string{"diamond", "free"} {
+		bad := &Pass{db: db, cfg: PassConfig{Tier: tier, Days: 14}}
+		bid := newLinkID()
+		if st, _, _, _ := createLink(t, bad, bid, "u1", "a@x", ""); st != 503 {
+			t.Errorf("PASS_TIER=%s: %d, want 503", tier, st)
+		}
+		var n int
+		db.QueryOne(pg.Scan(&n), `SELECT count(*) FROM pass.link WHERE link_id = ?`, bid)
+		if n != 0 {
+			t.Errorf("PASS_TIER=%s left a row", tier)
+		}
+	}
+}
+
+func TestPassCreateLinkLimit(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	for i := 0; i < 3; i++ {
+		mustLink(t, p, "u1", "a@x")
+	}
+	wantRefusal(t, p, "u1", "a@x", "limit")
+
+	seedPatron(t, db, "P3", "gold@x", 3, 15, false)
+	gold := &Pass{db: db, cfg: PassConfig{Tier: "silver", Days: 14}, publish: func(UserUpdated) {}}
+	for i := 0; i < 5; i++ {
+		mustLink(t, gold, "u3", "gold@x")
+	}
+	wantRefusal(t, gold, "u3", "gold@x", "limit")
+
+	seedManual(t, db, "g@webtor.invalid", 2, nil)
+	for i := 0; i < 10; i++ {
+		mustLink(t, p, "ug", "g@webtor.invalid")
+	}
+
+	// the limit belongs to the payer, not to the account
+	seedPatron(t, db, "P5", "e@x", 2, 5, false)
+	mustLink(t, p, "u5", "e@x")
+	mustLink(t, p, "u5", "e@x")
+	st, ok, _, _ := createLink(t, p, newLinkID(), "u6", "other@x", "P5")
+	if st != 200 || !ok {
+		t.Fatalf("second account of the payer: %d %v", st, ok)
+	}
+	st, ok, reason, _ := createLink(t, p, newLinkID(), "u6", "other@x", "P5")
+	if st != 200 || ok || reason != "limit" {
+		t.Errorf("4th link of the payer: %d %v %q", st, ok, reason)
+	}
+}
+
+func TestPassCreateLinkIdempotent(t *testing.T) { // Review Focus 1
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	ids := []string{newLinkID(), newLinkID(), newLinkID()}
+	codes := map[string]string{}
+	for _, id := range ids {
+		st, ok, _, l := createLink(t, p, id, "u1", "a@x", "")
+		if st != 200 || !ok {
+			t.Fatalf("%d %v", st, ok)
+		}
+		codes[id] = l.Code
+	}
+	st, ok, reason, l := createLink(t, p, ids[0], "u1", "a@x", "")
+	if st != 200 || !ok || reason != "" || l.Code != codes[ids[0]] {
+		t.Errorf("repeat at the limit: %d %v %q %+v", st, ok, reason, l)
+	}
+	var n int
+	db.QueryOne(pg.Scan(&n), `SELECT count(*) FROM pass.link`)
+	if n != 3 {
+		t.Errorf("rows=%d, want 3", n)
+	}
+	if _, err := db.Exec(`DELETE FROM patreon."member" WHERE user_id = 'P1'`); err != nil {
+		t.Fatal(err)
+	}
+	st, ok, reason, l = createLink(t, p, ids[1], "u1", "a@x", "")
+	if st != 200 || !ok || l.Code != codes[ids[1]] {
+		t.Errorf("repeat on pause: %d %v %q %+v", st, ok, reason, l)
+	}
+}
+
+func TestPassCreateLinkMonthUTC(t *testing.T) { // Review Focus 5
+	if n := time.Now().UTC(); n.Day() == 1 && n.Hour() == 0 && n.Minute() == 0 {
+		t.Skip("first minute of a UTC month")
+	}
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	now := time.Now().UTC()
+	ms := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 3; i++ {
+		insertLink(t, db, "patreon:P1", "u1", ms.Add(-time.Minute))
+	}
+	for i := 0; i < 3; i++ {
+		mustLink(t, p, "u1", "a@x")
+	}
+	wantRefusal(t, p, "u1", "a@x", "limit")
+}
+
+func TestPassCreateLinkKeepsIssuedTerms(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	seedPatron(t, db, "P3", "gold@x", 3, 15, false)
+	id := newLinkID()
+	if _, ok, _, _ := createLink(t, p, id, "u1", "a@x", ""); !ok {
+		t.Fatal("not ok")
+	}
+	p2 := &Pass{db: db, cfg: PassConfig{Tier: "gold", Days: 7}, publish: func(UserUpdated) {}}
+	_, ok, _, l := createLink(t, p2, id, "u1", "a@x", "")
+	if !ok || l.Days != 14 || l.TierID != 2 || l.TierName != "silver" {
+		t.Errorf("repeat under new settings: %v %+v", ok, l)
+	}
+	_, ok, _, l = createLink(t, p2, newLinkID(), "u3", "gold@x", "")
+	if !ok || l.Days != 7 || l.TierID != 3 {
+		t.Errorf("new link under new settings: %v %+v", ok, l)
+	}
+	var days, tier int
+	db.QueryOne(pg.Scan(&days, &tier), `SELECT pass_days, pass_tier_id FROM pass.link WHERE giver_user_id = 'u3'`)
+	if days != 7 || tier != 3 {
+		t.Errorf("row: days=%d tier=%d", days, tier)
+	}
+}
+
+func TestPassCreateLinkConcurrentLimit(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	var wg sync.WaitGroup
+	res := make([]string, 4)
+	for i := range res {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			st, ok, reason, _ := createLink(t, p, newLinkID(), "u1", "a@x", "")
+			switch {
+			case st == 200 && ok:
+				res[i] = "ok"
+			case st == 200:
+				res[i] = reason
+			default:
+				res[i] = "status"
+			}
+		}(i)
+	}
+	wg.Wait()
+	n := map[string]int{}
+	for _, r := range res {
+		n[r]++
+	}
+	if n["ok"] != 3 || n["limit"] != 1 {
+		t.Errorf("results: %v, want 3 ok and 1 limit", n)
 	}
 }
