@@ -11,6 +11,17 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+// patreonHistory is check 8's sign of a Patreon history: a trial, lifetime support or
+// an entitlement, ever.
+const patreonHistory = `((payload->'data'->'attributes'->>'is_free_trial') = 'true'
+	OR coalesce((payload->'data'->'attributes'->>'campaign_lifetime_support_cents')::numeric, 0) > 0
+	OR coalesce((payload->'data'->'attributes'->>'currently_entitled_amount_cents')::numeric, 0) > 0)`
+
+// patreonHistoryByEmail reads through patreon.message_member_email_lower_idx
+// (migration 11): its lower(...) must stay character for character the index's.
+const patreonHistoryByEmail = `SELECT 1 FROM patreon.message
+	WHERE lower(payload->'data'->'attributes'->>'email') = lower(btrim(?)) AND ` + patreonHistory
+
 type passRedeemRequest struct {
 	Code               string    `json:"code"`
 	UserID             string    `json:"user_id"`
@@ -58,16 +69,12 @@ func recipientRefusal(ctx context.Context, tx *pg.Tx, l passRedeemRow, req passR
 		return "already_received", err
 	}
 	// 8: Patreon history — a trial, lifetime support or an entitlement, ever
-	const history = `((payload->'data'->'attributes'->>'is_free_trial') = 'true'
-		OR coalesce((payload->'data'->'attributes'->>'campaign_lifetime_support_cents')::numeric, 0) > 0
-		OR coalesce((payload->'data'->'attributes'->>'currently_entitled_amount_cents')::numeric, 0) > 0)`
-	if b, err := exists("failed to check patreon history by email", `SELECT 1 FROM patreon.message
-		WHERE lower(payload->'data'->'attributes'->>'email') = lower(btrim(?)) AND `+history, req.Email); err != nil || b {
+	if b, err := exists("failed to check patreon history by email", patreonHistoryByEmail, req.Email); err != nil || b {
 		return "patreon_history", err
 	}
 	if req.PatreonUserID != "" {
 		if b, err := exists("failed to check patreon history by id", `SELECT 1 FROM patreon.message
-			WHERE patreon.message_user_id(payload) = ? AND `+history, req.PatreonUserID); err != nil || b {
+			WHERE patreon.message_user_id(payload) = ? AND `+patreonHistory, req.PatreonUserID); err != nil || b {
 			return "patreon_history", err
 		}
 	}
