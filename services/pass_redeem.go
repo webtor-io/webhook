@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/go-pg/pg/v10"
+	"github.com/go-pg/pg/v10/orm"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 )
@@ -51,15 +52,34 @@ type passRedeemRow struct {
 
 const passNewPersonWindow = 7 * 24 * time.Hour
 
-// recipientRefusal runs checks 6–9 in order; "" = passed.
-func recipientRefusal(ctx context.Context, tx *pg.Tx, l passRedeemRow, req passRedeemRequest) (string, error) {
+// recipientRefusal runs checks 5–9 in order; "" = passed, and always "" with an error.
+// Shared by redeem (after check 4) and peek (never check 4: peek must not reveal whether the giver still pays).
+func recipientRefusal(ctx context.Context, db orm.DB, l passRedeemRow, req passRedeemRequest) (code string, err error) {
+	defer func() { // checks 7–9 below return their code together with a query error
+		if err != nil {
+			code = ""
+		}
+	}()
+	// 5: the giver's own account or payer
+	if req.UserID == l.GiverUserID {
+		return "self", nil
+	}
+	var keys []string
+	if _, err := db.QueryContext(ctx, &keys, `SELECT payer_key FROM pass.giver_tier(?, NULLIF(?, ''))`, req.Email, req.PatreonUserID); err != nil {
+		return "", errors.Wrap(err, "failed to select recipient payer")
+	}
+	for _, k := range keys {
+		if k == l.GiverPayerKey {
+			return "self", nil
+		}
+	}
 	// 6: a new person
 	if !req.AccountFirstSeenAt.After(l.CreatedAt.Add(-passNewPersonWindow)) {
 		return "not_new", nil
 	}
 	exists := func(what, q string, args ...interface{}) (bool, error) {
 		var b bool
-		if _, err := tx.QueryOneContext(ctx, pg.Scan(&b), `SELECT EXISTS (`+q+`)`, args...); err != nil {
+		if _, err := db.QueryOneContext(ctx, pg.Scan(&b), `SELECT EXISTS (`+q+`)`, args...); err != nil {
 			return false, errors.Wrap(err, what)
 		}
 		return b, nil
@@ -83,11 +103,11 @@ func recipientRefusal(ctx context.Context, tx *pg.Tx, l passRedeemRow, req passR
 		return "has_tier", err
 	}
 	var held int
-	if _, err := tx.QueryOneContext(ctx, pg.Scan(&held), `SELECT coalesce(max(tier_id), 0) FROM public.get_member_claims_by_email(?)`, req.Email); err != nil {
+	if _, err := db.QueryOneContext(ctx, pg.Scan(&held), `SELECT coalesce(max(tier_id), 0) FROM public.get_member_claims_by_email(?)`, req.Email); err != nil {
 		return "", errors.Wrap(err, "failed to select tier by email")
 	}
 	if held < l.PassTierID && req.PatreonUserID != "" {
-		if _, err := tx.QueryOneContext(ctx, pg.Scan(&held), `SELECT coalesce(max(tier_id), 0) FROM public.get_member_claims_by_patreon_id(?)`, req.PatreonUserID); err != nil {
+		if _, err := db.QueryOneContext(ctx, pg.Scan(&held), `SELECT coalesce(max(tier_id), 0) FROM public.get_member_claims_by_patreon_id(?)`, req.PatreonUserID); err != nil {
 			return "", errors.Wrap(err, "failed to select tier by patreon id")
 		}
 	}
@@ -162,20 +182,7 @@ func (s *Pass) handleRedeem(w http.ResponseWriter, r *http.Request) {
 		if paidTier < row.PassTierID {
 			return passRefusal("giver_not_paying")
 		}
-		// 5: the giver's own account or payer
-		if req.UserID == row.GiverUserID {
-			return passRefusal("self")
-		}
-		var keys []string
-		if _, err := tx.QueryContext(ctx, &keys, `SELECT payer_key FROM pass.giver_tier(?, NULLIF(?, ''))`, req.Email, req.PatreonUserID); err != nil {
-			return errors.Wrap(err, "failed to select recipient payer")
-		}
-		for _, k := range keys {
-			if k == row.GiverPayerKey {
-				return passRefusal("self")
-			}
-		}
-		// 6–9
+		// 5–9
 		code, err := recipientRefusal(ctx, tx, row, req)
 		if err != nil {
 			return err

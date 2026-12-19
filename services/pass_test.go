@@ -1,11 +1,13 @@
 package services
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -52,7 +54,7 @@ func TestNewPassConfig(t *testing.T) {
 
 // passTestDB gives a database with the hand-made tables (patreon.member,
 // billing, manual, tier) in a minimal shape, stub claims functions, and the
-// real migrations 9 and 10 applied. Real claim rules live in the helmfile repo's
+// real migrations 9, 10 and 12 applied. Real claim rules live in the helmfile repo's
 // manual DDL; the tests check what the migrations do with the sources.
 func passTestDB(t *testing.T) *pg.DB {
 	t.Helper()
@@ -92,6 +94,7 @@ func migrate(t *testing.T, db *pg.DB) {
 	t.Helper()
 	applySQL(t, db, "9_pass.tx.up.sql")
 	applySQL(t, db, "10_pass_manual_givers.tx.up.sql")
+	applySQL(t, db, "12_tier_pass_links.tx.up.sql")
 }
 
 func applySQL(t *testing.T, db *pg.DB, file string) {
@@ -384,12 +387,105 @@ func TestPassGiverTier(t *testing.T) {
 	}
 }
 
-func TestPassMonthlyLimit(t *testing.T) {
-	for tier, want := range map[string]int{"silver": 3, "gold": 5, "sparkling": 5, "bronze": 0, "free": 0, "diamond": 0, "": 0} {
-		if got := passMonthlyLimit(tier); got != want {
-			t.Errorf("%q: %d, want %d", tier, got, want)
+// tierLimits reads public.tier.pass_links_per_month by tier name.
+func tierLimits(t *testing.T, db *pg.DB) map[string]int {
+	t.Helper()
+	var rows []struct {
+		Name  string
+		Limit int
+	}
+	if _, err := db.Query(&rows, `SELECT name, pass_links_per_month AS "limit" FROM public.tier`); err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]int{}
+	for _, r := range rows {
+		m[r.Name] = r.Limit
+	}
+	return m
+}
+
+// The monthly limit is the giver tier's public.tier.pass_links_per_month (migration 12).
+func TestPassLimitFromTier(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	if got, want := tierLimits(t, db), map[string]int{"free": 0, "bronze": 0, "silver": 3, "gold": 5, "sparkling": 5}; !reflect.DeepEqual(got, want) {
+		t.Errorf("seeded %v, want %v", got, want)
+	}
+	if _, err := db.Exec(`UPDATE public.tier SET pass_links_per_month = -1 WHERE name = 'gold'`); err == nil {
+		t.Error("a negative limit was accepted")
+	}
+	if _, err := db.Exec(`UPDATE public.tier SET pass_links_per_month = 2 WHERE name = 'gold'`); err != nil {
+		t.Fatal(err)
+	}
+	seedPatron(t, db, "P3", "gold@x", 3, 15, false)
+	if got := giver(t, p, "u3", "gold@x", ""); got.State != "active" || got.Limit != 2 {
+		t.Errorf("gold at 2: %+v", got)
+	}
+	mustLink(t, p, "u3", "gold@x")
+	mustLink(t, p, "u3", "gold@x")
+	wantRefusal(t, p, "u3", "gold@x", "limit")
+	// 0 = the tier cannot give, even above the pass tier
+	if _, err := db.Exec(`UPDATE public.tier SET pass_links_per_month = 0 WHERE name = 'gold'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := giver(t, p, "u3", "gold@x", ""); got.State != "paused" || got.Limit != 0 {
+		t.Errorf("gold at 0: %+v", got)
+	}
+	wantRefusal(t, p, "u3", "gold@x", "not_paying")
+}
+
+// Down of 12 drops the column; up again seeds it again.
+func TestPassMigration12Down(t *testing.T) {
+	db := passTestDB(t)
+	applySQL(t, db, "12_tier_pass_links.tx.down.sql")
+	var n int
+	if _, err := db.QueryOne(pg.Scan(&n), `SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'tier' AND column_name = 'pass_links_per_month'`); err != nil || n != 0 {
+		t.Fatalf("after down: n=%d err=%v", n, err)
+	}
+	applySQL(t, db, "12_tier_pass_links.tx.up.sql")
+	if got := tierLimits(t, db); got["silver"] != 3 || got["gold"] != 5 {
+		t.Errorf("up again: %v", got)
+	}
+}
+
+// Migration 12 alters public.tier, which every claims query reads: while its
+// ALTER waits for a lock, every later reader of tier queues behind it. So both
+// directions give up after a few seconds (lock_not_available, 55P03) instead of
+// waiting; the transaction rolls back, the new pod fails to start and the old ones keep serving.
+func TestPassMigration12LockTimeout(t *testing.T) {
+	db := passTestDB(t)
+	underLock := func(file string) {
+		t.Helper()
+		holder, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = holder.Rollback() }()
+		if _, err := holder.Exec(`LOCK TABLE public.tier IN ACCESS SHARE MODE`); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile("../migrations/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		start := time.Now()
+		err = db.RunInTransaction(ctx, func(tx *pg.Tx) error {
+			_, err := tx.ExecContext(ctx, string(b))
+			return err
+		})
+		var pe pg.Error
+		if !errors.As(err, &pe) || pe.Field('C') != "55P03" {
+			t.Fatalf("%s under a held lock: err=%v after %s, want lock_not_available (55P03)", file, err, time.Since(start).Round(time.Second))
+		}
+		if d := time.Since(start); d > 10*time.Second {
+			t.Errorf("%s gave up after %s, want a few seconds", file, d.Round(time.Second))
 		}
 	}
+	underLock("12_tier_pass_links.tx.down.sql") // the column is there
+	applySQL(t, db, "12_tier_pass_links.tx.down.sql")
+	underLock("12_tier_pass_links.tx.up.sql")
 }
 
 // Down of migration 10 restores migration 9's rule: manual rows give nothing, .invalid still gives as tech:.
@@ -537,8 +633,8 @@ func TestPassGiver(t *testing.T) {
 	if got := giver(t, p, "u3", "gold@x", ""); got.Limit != 5 || got.State != "active" || got.TierID != 3 {
 		t.Errorf("gold: %+v", got)
 	}
-	if got := giver(t, p, "ug", "g@webtor.invalid", ""); got.State != "active" || !got.Unlimited || got.Limit != 0 {
-		t.Errorf("tech: %+v", got)
+	if got := giver(t, p, "ug", "g@webtor.invalid", ""); got.State != "active" || got.Limit != 3 {
+		t.Errorf("tech silver: %+v", got)
 	}
 	if got := giver(t, p, "ub", "b@x", ""); got.State != "none" || got.TierID != 1 || got.Limit != 0 || got.Links == nil {
 		t.Errorf("bronze: %+v", got)
@@ -568,10 +664,10 @@ func TestPassGiverManual(t *testing.T) {
 	if got, want := giver(t, p, "us", "ms@x", ""), (passGiverResponse{State: "active", TierID: 2, Limit: 3, Links: []passLink{}}); !reflect.DeepEqual(got, want) {
 		t.Errorf("manual silver: %+v", got)
 	}
-	if got := giver(t, p, "ug", "mg@x", ""); got.State != "active" || got.TierID != 3 || got.Limit != 5 || got.Unlimited {
+	if got := giver(t, p, "ug", "mg@x", ""); got.State != "active" || got.TierID != 3 || got.Limit != 5 {
 		t.Errorf("manual gold: %+v", got)
 	}
-	if got := giver(t, p, "usp", "spark@x", ""); got.State != "active" || got.TierID != 6 || got.Limit != 5 || got.Unlimited {
+	if got := giver(t, p, "usp", "spark@x", ""); got.State != "active" || got.TierID != 6 || got.Limit != 5 {
 		t.Errorf("manual sparkling: %+v", got)
 	}
 	if got := giver(t, p, "ub", "mb@x", ""); got.State != "none" || got.TierID != 1 || got.Limit != 0 || got.Links == nil || len(got.Links) != 0 {
@@ -781,11 +877,6 @@ func TestPassCreateLinkLimit(t *testing.T) {
 	}
 	wantRefusal(t, gold, "u3", "gold@x", "limit")
 
-	seedManual(t, db, "g@webtor.invalid", 2, nil)
-	for i := 0; i < 10; i++ {
-		mustLink(t, p, "ug", "g@webtor.invalid")
-	}
-
 	// the limit belongs to the payer, not to the account
 	seedPatron(t, db, "P5", "e@x", 2, 5, false)
 	mustLink(t, p, "u5", "e@x")
@@ -798,6 +889,38 @@ func TestPassCreateLinkLimit(t *testing.T) {
 	if st != 200 || ok || reason != "limit" {
 		t.Errorf("4th link of the payer: %d %v %q", st, ok, reason)
 	}
+}
+
+// .invalid test givers give with their tier's limit, counted under their own tech: key.
+func TestPassTechGiverLimited(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedManual(t, db, "gg@webtor.invalid", 3, nil)
+	if got := giver(t, p, "ug", "gg@webtor.invalid", ""); got.State != "active" || got.TierID != 3 || got.Limit != 5 {
+		t.Errorf("tech gold: %+v", got)
+	}
+	if _, out := passDo(t, p, "POST", "/pass/giver", `{"user_id":"ug","email":"gg@webtor.invalid"}`); strings.Contains(string(out), "unlimited") {
+		t.Errorf("giver JSON carries unlimited: %s", out)
+	}
+	for i := 0; i < 5; i++ {
+		mustLink(t, p, "ug", "gg@webtor.invalid")
+	}
+	wantRefusal(t, p, "ug", "gg@webtor.invalid", "limit")
+	var keys []string
+	if _, err := db.Query(&keys, `SELECT DISTINCT giver_payer_key FROM pass.link`); err != nil {
+		t.Fatal(err)
+	}
+	if want := "tech:" + fpHex(t, db, "gg@webtor.invalid"); len(keys) != 1 || keys[0] != want {
+		t.Errorf("payer keys %v, want [%s]", keys, want)
+	}
+	// a tier at or above the pass tier without a monthly limit gives nothing, test account or not
+	if _, err := db.Exec(`INSERT INTO public.tier (tier_id, name) VALUES (4, 'platinum')`); err != nil {
+		t.Fatal(err)
+	}
+	seedManual(t, db, "gp@webtor.invalid", 4, nil)
+	if got := giver(t, p, "up", "gp@webtor.invalid", ""); got.State != "none" || got.Limit != 0 {
+		t.Errorf("tech platinum: %+v", got)
+	}
+	wantRefusal(t, p, "up", "gp@webtor.invalid", "not_paying")
 }
 
 func TestPassCreateLinkManualLimit(t *testing.T) {
@@ -1004,8 +1127,15 @@ func TestPassCreateLinkConcurrentOtherUser(t *testing.T) {
 
 func peek(t *testing.T, p *Pass, code, userID string) (status int, r passPeekResponse, reason string) {
 	t.Helper()
-	body, _ := json.Marshal(passPeekRequest{Code: code, UserID: userID})
+	status, r, reason, _ = peekAs(t, p, passPeekRequest{Code: code, UserID: userID})
+	return
+}
+
+func peekAs(t *testing.T, p *Pass, req passPeekRequest) (status int, r passPeekResponse, reason, raw string) {
+	t.Helper()
+	body, _ := json.Marshal(req)
 	status, out := passDo(t, p, "POST", "/pass/peek", string(body))
+	raw = string(out)
 	if status != 200 {
 		return
 	}
