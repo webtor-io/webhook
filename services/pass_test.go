@@ -22,22 +22,21 @@ import (
 
 func TestNewPassConfig(t *testing.T) {
 	cases := []struct {
-		tier      string
-		days, max int
-		want      PassConfig
-		errHas    string
+		tier   string
+		days   int
+		want   PassConfig
+		errHas string
 	}{
-		{"", 0, -1, PassConfig{}, ""},
-		{" ", 0, -1, PassConfig{}, ""},
-		{" Silver ", 14, 0, PassConfig{"silver", 14, 0}, ""},
-		{"silver", 0, 0, PassConfig{}, "PASS_DAYS"},
-		{"silver", 366, 0, PassConfig{}, "PASS_DAYS"},
-		{"silver", 1, 0, PassConfig{"silver", 1, 0}, ""},
-		{"silver", 365, 3000, PassConfig{"silver", 365, 3000}, ""},
-		{"silver", 14, -1, PassConfig{}, "PASS_MAX_ACTIVE"},
+		{"", 0, PassConfig{}, ""},
+		{" ", 0, PassConfig{}, ""},
+		{" Silver ", 14, PassConfig{"silver", 14}, ""},
+		{"silver", 0, PassConfig{}, "PASS_DAYS"},
+		{"silver", 366, PassConfig{}, "PASS_DAYS"},
+		{"silver", 1, PassConfig{"silver", 1}, ""},
+		{"silver", 365, PassConfig{"silver", 365}, ""},
 	}
 	for _, c := range cases {
-		got, err := newPassConfig(c.tier, c.days, c.max)
+		got, err := newPassConfig(c.tier, c.days)
 		if c.errHas == "" {
 			if err != nil || got != c.want {
 				t.Errorf("%+v: got %+v, %v", c, got, err)

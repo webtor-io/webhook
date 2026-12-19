@@ -131,8 +131,6 @@ Settings:
   passes are off: `/pass/*` answers 503, `/prices` has no `friends_pass`, one
   Info line at start, no FATAL.
 - `PASS_DAYS` — the term, 1…365. Outside it with `PASS_TIER` set = FATAL at start.
-- `PASS_MAX_ACTIVE` — ceiling of active passes, `0` = none. Negative with
-  `PASS_TIER` set = FATAL at start.
 
 The tier and term are stored on the link when it is created, so changing the
 settings never alters links already given.
@@ -142,8 +140,8 @@ Down of 10 (`10_pass_manual_givers`) is safe — it only restores 9's functions 
 
 A refusal is HTTP 200 `{"ok":false,"reason":"<code>"}`. Codes: `not_paying`,
 `limit` (link creation); `not_found`, `expired`, `used`, `giver_not_paying`,
-`self`, `already_received`, `not_new`, `patreon_history`, `has_tier`,
-`capacity` (redeem; `not_found` also from peek).
+`self`, `already_received`, `not_new`, `patreon_history`, `has_tier`
+(redeem; `not_found` also from peek).
 
 State lives in schema `pass`: table `pass.link` and helper functions, among
 them `pass.fp(text)` — the email fingerprint, defined only there (claims-provider
