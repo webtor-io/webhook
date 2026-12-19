@@ -221,6 +221,25 @@ func TestPassRedeemRefusals(t *testing.T) {
 	}
 }
 
+// check 4 for a manual giver: its manual.member row must still be active.
+func TestPassRedeemManualGiver(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedManual(t, db, "mg@x", 3, nil)
+	l := mustLink(t, p, "ug", "mg@x")
+	wantRedeemRefusal(t, p, redeemReq(l.Code, "ug2", "mg@x"), "self") // another account on the giver's email
+	if st, r, reason := redeem(t, p, redeemReq(l.Code, "u2", "f@x")); st != 200 || !r.OK {
+		t.Fatalf("manual gold giver: %d %+v %q", st, r, reason)
+	}
+	l = mustLink(t, p, "ug", "mg@x")
+	if _, err := db.Exec(`UPDATE manual.member SET expire_at = now() - interval '1 hour' WHERE email = 'mg@x'`); err != nil {
+		t.Fatal(err)
+	}
+	wantRedeemRefusal(t, p, redeemReq(l.Code, "u3", "f3@x"), "giver_not_paying")
+	if n, err := redeemedCount(db, l.Code); err != nil || n != 0 {
+		t.Errorf("redeemed rows %d err %v, want 0", n, err)
+	}
+}
+
 func TestPassRedeemUsesLinkTerm(t *testing.T) {
 	p, db, _ := newTestPass(t, testPassCfg)
 	seedPatron(t, db, "P1", "a@x", 2, 5, false)
@@ -386,21 +405,6 @@ func TestPassRedeemRecipientChecks(t *testing.T) {
 	gl := mustLink(t, pgold, "u3", "gold@x")
 	seedManual(t, db, "ms@x", 2, nil)
 	ok(req(gl.Code, "ms@x")) // p activates with PASS_TIER silver; the link's own tier is gold
-	// 10
-	pc := &Pass{db: db, cfg: PassConfig{Tier: "silver", Days: 14, MaxActive: 1}, publish: func(UserUpdated) {}}
-	wantRedeemRefusal(t, pc, req(fresh(time.Now()), "cap1@x"), "capacity") // earlier redeems are active
-	for _, c := range []struct{ name, set string }{{"expired", `pass_expires_at = now() - interval '1 hour'`}, {"revoked", `revoked_at = now()`}} {
-		if _, err := db.Exec(`UPDATE pass.link SET ` + c.set + ` WHERE redeemed_at IS NOT NULL`); err != nil {
-			t.Fatal(err)
-		}
-		if st, resp, reason := redeem(t, pc, redeemReq(fresh(time.Now()), "u"+c.name, c.name+"@x")); st != 200 || !resp.OK {
-			t.Errorf("%s: %d %+v %q, want ok", c.name, st, resp, reason)
-		}
-		if _, err := db.Exec(`UPDATE pass.link SET revoked_at = now() WHERE redeemed_at IS NOT NULL`); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ok(redeemReq(fresh(time.Now()), "u5", "zero@x")) // maxActive 0: no ceiling
 	// order: the first refusal wins
 	seedManual(t, db, "both@x", 2, nil)
 	r = req(fresh(time.Now()), "both@x")
@@ -478,20 +482,4 @@ func mustLinkRaw(t *testing.T, db *pg.DB) string {
 	t.Helper()
 	_, code := insertLink(t, db, "patreon:P1", "u1", time.Now())
 	return code
-}
-
-// The ceiling is `count >= MaxActive`: with exactly MaxActive active passes the next redeem is refused.
-func TestPassRedeemCeilingBoundary(t *testing.T) {
-	p, db, _ := newTestPass(t, testPassCfg)
-	seedPatron(t, db, "P1", "a@x", 2, 5, false)
-	fresh := func() string { _, code := insertLink(t, db, "patreon:P1", "u1", time.Now()); return code }
-	if st, resp, reason := redeem(t, p, redeemReq(fresh(), "u5", "one@x")); st != 200 || !resp.OK {
-		t.Fatalf("first: %d %+v %q", st, resp, reason)
-	}
-	p1 := &Pass{db: db, cfg: PassConfig{Tier: "silver", Days: 14, MaxActive: 1}, publish: func(UserUpdated) {}}
-	wantRedeemRefusal(t, p1, redeemReq(fresh(), "u6", "two@x"), "capacity")
-	p2 := &Pass{db: db, cfg: PassConfig{Tier: "silver", Days: 14, MaxActive: 2}, publish: func(UserUpdated) {}}
-	if st, resp, reason := redeem(t, p2, redeemReq(fresh(), "u6", "two@x")); st != 200 || !resp.OK {
-		t.Errorf("MaxActive 2 with one active: %d %+v %q, want ok", st, resp, reason)
-	}
 }

@@ -95,8 +95,22 @@ Empty `NOWPAYMENTS_API_KEY` disables invoice creation at the provider.
 
 ### Friends Pass API (cluster-internal, no auth)
 
-A paying member gives a link; the recipient redeems it for a time-limited
+A giver gives a link; the recipient redeems it for a time-limited
 membership on the gift tier. Called by web-ui only.
+
+Who may give: whoever holds now — through Patreon, crypto or a row in
+`manual.member` — a tier not below `PASS_TIER` (silver at launch) that has a
+monthly limit (silver 3, gold 5, sparkling 5), or a `.invalid` test giver on a
+tier not below `PASS_TIER` (no limit). Sparkling is a manual-only tier above gold; it gives as
+gold. The limit counts links per UTC calendar month under the payer key the
+link is stored under: `patreon:<user_id>`, `email:<hex fp>` (crypto, or a
+patron without a Patreon id), `manual:<hex fp>` — the `manual.member` rows of
+one email (the account's email or its linked Patreon email) — and
+`tech:<hex fp>` (`.invalid`); limits apply to every key but `tech:`. With
+several sources the highest tier wins, on a tie a paid source. At redeem the
+source behind the key must still hold the link's tier (`giver_not_paying`
+otherwise). Metrics: `manual:` is a separate source — its recipients count,
+its givers are not payers; `tech:` is excluded everywhere.
 
 - `POST /pass/giver` — what the giver may do and their links
 - `PUT /pass/link/{link_id}` — create a link (idempotent per caller-supplied uuid)
@@ -117,28 +131,21 @@ Settings:
   passes are off: `/pass/*` answers 503, `/prices` has no `friends_pass`, one
   Info line at start, no FATAL.
 - `PASS_DAYS` — the term, 1…365. Outside it with `PASS_TIER` set = FATAL at start.
-- `PASS_MAX_ACTIVE` — ceiling of active passes, `0` = none. Negative with
-  `PASS_TIER` set = FATAL at start.
 
 The tier and term are stored on the link when it is created, so changing the
 settings never alters links already given.
 
-Never run `migrate down` past 9 in production: `9_pass.tx.down.sql` drops schema `pass` — every link, every active pass and the one-gift-per-email history. Roll back by image (the schema stays) and stop gifts with the kill switch.
+Never run `migrate down` past 9 in production: `9_pass.tx.down.sql` drops schema `pass` — every link, every active pass and the one-gift-per-email history. Roll back by image (the schema stays) and stop gifts with the web-ui flag `FRIENDS_PASS` (active passes run out their term).
+Down of 10 (`10_pass_manual_givers`) is safe — it only restores 9's functions — but links under `manual:` keys then fail check 4 (`giver_not_paying`) until it is up again.
 
 A refusal is HTTP 200 `{"ok":false,"reason":"<code>"}`. Codes: `not_paying`,
 `limit` (link creation); `not_found`, `expired`, `used`, `giver_not_paying`,
-`self`, `already_received`, `not_new`, `patreon_history`, `has_tier`,
-`capacity` (redeem; `not_found` also from peek).
+`self`, `already_received`, `not_new`, `patreon_history`, `has_tier`
+(redeem; `not_found` also from peek).
 
 State lives in schema `pass`: table `pass.link` and helper functions, among
 them `pass.fp(text)` — the email fingerprint, defined only there (claims-provider
 calls it too).
-
-Kill switch (irreversible — revoked links cannot be restored):
-
-```sql
-UPDATE pass.link SET revoked_at = now() WHERE revoked_at IS NULL;
-```
 
 Before the rollout, create the index on `patreon.message` for the by-email
 history lookup by hand (it is not a migration; see the helmfile change).

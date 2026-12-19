@@ -22,22 +22,21 @@ import (
 
 func TestNewPassConfig(t *testing.T) {
 	cases := []struct {
-		tier      string
-		days, max int
-		want      PassConfig
-		errHas    string
+		tier   string
+		days   int
+		want   PassConfig
+		errHas string
 	}{
-		{"", 0, -1, PassConfig{}, ""},
-		{" ", 0, -1, PassConfig{}, ""},
-		{" Silver ", 14, 0, PassConfig{"silver", 14, 0}, ""},
-		{"silver", 0, 0, PassConfig{}, "PASS_DAYS"},
-		{"silver", 366, 0, PassConfig{}, "PASS_DAYS"},
-		{"silver", 1, 0, PassConfig{"silver", 1, 0}, ""},
-		{"silver", 365, 3000, PassConfig{"silver", 365, 3000}, ""},
-		{"silver", 14, -1, PassConfig{}, "PASS_MAX_ACTIVE"},
+		{"", 0, PassConfig{}, ""},
+		{" ", 0, PassConfig{}, ""},
+		{" Silver ", 14, PassConfig{"silver", 14}, ""},
+		{"silver", 0, PassConfig{}, "PASS_DAYS"},
+		{"silver", 366, PassConfig{}, "PASS_DAYS"},
+		{"silver", 1, PassConfig{"silver", 1}, ""},
+		{"silver", 365, PassConfig{"silver", 365}, ""},
 	}
 	for _, c := range cases {
-		got, err := newPassConfig(c.tier, c.days, c.max)
+		got, err := newPassConfig(c.tier, c.days)
 		if c.errHas == "" {
 			if err != nil || got != c.want {
 				t.Errorf("%+v: got %+v, %v", c, got, err)
@@ -53,8 +52,8 @@ func TestNewPassConfig(t *testing.T) {
 
 // passTestDB gives a database with the hand-made tables (patreon.member,
 // billing, manual, tier) in a minimal shape, stub claims functions, and the
-// real migration 9 applied. Real claim rules live in the helmfile repo's manual
-// DDL; the tests check what migration 9 does with the sources.
+// real migrations 9 and 10 applied. Real claim rules live in the helmfile repo's
+// manual DDL; the tests check what the migrations do with the sources.
 func passTestDB(t *testing.T) *pg.DB {
 	t.Helper()
 	db := testDB(t)
@@ -71,7 +70,7 @@ func passTestDB(t *testing.T) *pg.DB {
 		`CREATE TABLE manual.member (email text, tier_id smallint, expire_at timestamptz)`,
 		`CREATE TABLE public.tier (tier_id smallint PRIMARY KEY, name text NOT NULL, download_rate bigint, vault_points bigint,
 			site_noads bool NOT NULL DEFAULT false, embed_noads bool NOT NULL DEFAULT false)`,
-		`INSERT INTO public.tier (tier_id, name) VALUES (0,'free'),(1,'bronze'),(2,'silver'),(3,'gold')`,
+		`INSERT INTO public.tier (tier_id, name) VALUES (0,'free'),(1,'bronze'),(2,'silver'),(3,'gold'),(6,'sparkling')`,
 		`CREATE FUNCTION public.get_member_claims_by_email(_email text) RETURNS TABLE (tier_id smallint) LANGUAGE plpgsql AS $$
 			BEGIN RETURN QUERY SELECT COALESCE(max(s.t), 0)::smallint FROM (
 				SELECT m.tier_id t FROM manual.member m WHERE lower(m.email) = lower(_email) AND (m.expire_at IS NULL OR m.expire_at > now())
@@ -88,14 +87,21 @@ func passTestDB(t *testing.T) *pg.DB {
 	return db
 }
 
+// migrate applies the pass migrations in order.
 func migrate(t *testing.T, db *pg.DB) {
 	t.Helper()
-	b, err := os.ReadFile("../migrations/9_pass.tx.up.sql")
+	applySQL(t, db, "9_pass.tx.up.sql")
+	applySQL(t, db, "10_pass_manual_givers.tx.up.sql")
+}
+
+func applySQL(t *testing.T, db *pg.DB, file string) {
+	t.Helper()
+	b, err := os.ReadFile("../migrations/" + file)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(string(b)); err != nil {
-		t.Fatal(err)
+		t.Fatalf("%s: %v", file, err)
 	}
 }
 
@@ -292,13 +298,20 @@ func TestPassPayerPaidTier(t *testing.T) {
 	yesterday := time.Now().Add(-24 * time.Hour)
 	seedManual(t, db, "g@webtor.invalid", 2, nil)
 	seedManual(t, db, "old@webtor.invalid", 2, &yesterday)
+	seedManual(t, db, "mold@x", 2, &yesterday)
+	seedManual(t, db, " Mixed@X ", 2, nil)
 	for key, want := range map[string]int{
 		"patreon:P1":                                 2,
 		"email:" + fpHex(t, db, "c@x"):               3,
 		"email:" + fpHex(t, db, "n@x"):               2,
 		"tech:" + fpHex(t, db, "g@webtor.invalid"):   2,
 		"tech:" + fpHex(t, db, "old@webtor.invalid"): 0,
-		"tech:" + fpHex(t, db, "m@x"):                0,
+		"tech:" + fpHex(t, db, "m@x"):                0, // tech: is .invalid-only
+		"manual:" + fpHex(t, db, "m@x"):              3, // active manual Gold
+		"manual:" + fpHex(t, db, "mold@x"):           0, // expired
+		"manual:" + fpHex(t, db, "g@webtor.invalid"): 0, // .invalid is tech:, never manual:
+		"manual:" + fpHex(t, db, "mixed@x"):          2, // stored as " Mixed@X "
+		"manual:zz":                                  0, // bad hex
 		"patreon:nope":                               0,
 		"bogus":                                      0,
 	} {
@@ -309,35 +322,107 @@ func TestPassPayerPaidTier(t *testing.T) {
 	}
 }
 
+type giverRow struct {
+	Tier      int
+	Key       string
+	Unlimited bool
+}
+
+func giverTier(t *testing.T, db *pg.DB, email, pid string) []giverRow {
+	t.Helper()
+	var r []giverRow
+	if _, err := db.Query(&r, `SELECT tier_id AS tier, payer_key AS key, unlimited FROM pass.giver_tier(NULLIF(?, ''), NULLIF(?, ''))`, email, pid); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
 func TestPassGiverTier(t *testing.T) {
 	db := passTestDB(t)
 	seedPaid(t, db)
 	yesterday := time.Now().Add(-24 * time.Hour)
 	seedManual(t, db, "g@webtor.invalid", 2, nil)
 	seedManual(t, db, "old@webtor.invalid", 2, &yesterday)
-	type row struct {
-		Tier      int
-		Key       string
-		Unlimited bool
+	seedManual(t, db, "ms@x", 2, nil)
+	seedManual(t, db, "mexp@x", 3, &yesterday)
+	seedManual(t, db, "mb@x", 1, nil)
+	seedManual(t, db, "m0@x", 0, nil)
+	seedManual(t, db, "spark@x", 6, nil)
+	seedPatron(t, db, "PS", "tie@x", 2, 5, false)
+	seedManual(t, db, "tie@x", 2, nil)
+	seedPatron(t, db, "PG", "up@x", 2, 5, false)
+	seedManual(t, db, "up@x", 3, nil)
+	seedManual(t, db, " Mixed@X ", 2, nil)
+	seedManual(t, db, " G2@Webtor.INVALID ", 2, nil)
+	seedPatron(t, db, "PM", "pm@x", 2, 0, false) // linked Patreon account, not paying
+	seedManual(t, db, "PM@X ", 3, nil)
+	man := func(e string) string { return "manual:" + fpHex(t, db, e) }
+	for _, c := range []struct {
+		email, pid, why string
+		want            []giverRow
+	}{
+		{"a@x", "", "patreon Silver", []giverRow{{2, "patreon:P1", false}}},
+		{"G@webtor.invalid", "", ".invalid: tech, unlimited", []giverRow{{2, "tech:" + fpHex(t, db, "g@webtor.invalid"), true}}},
+		{"old@webtor.invalid", "", "expired .invalid", nil},
+		{"m@x", "", "manual Gold gives under manual:", []giverRow{{3, man("m@x"), false}}},
+		{" M@X ", "", "manual email is case/space-insensitive", []giverRow{{3, man("m@x"), false}}},
+		{"ms@x", "", "manual Silver", []giverRow{{2, man("ms@x"), false}}},
+		{"mexp@x", "", "expired manual Gold", nil},
+		{"mb@x", "", "manual Bronze: a row, canGive refuses it", []giverRow{{1, man("mb@x"), false}}},
+		{"m0@x", "", "manual tier 0", nil},
+		{"spark@x", "", "manual sparkling", []giverRow{{6, man("spark@x"), false}}},
+		{"tie@x", "", "patreon Silver + manual Silver: paid wins the tie", []giverRow{{2, "patreon:PS", false}}},
+		{"up@x", "", "patreon Silver + manual Gold: higher tier wins", []giverRow{{3, man("up@x"), false}}},
+		{"mixed@x", "", "stored email with case and spaces", []giverRow{{2, man("mixed@x"), false}}},
+		{"g2@webtor.invalid", "", "stored .invalid with case and spaces: tech, unlimited", []giverRow{{2, "tech:" + fpHex(t, db, "g2@webtor.invalid"), true}}},
+		{"acct@y", "PM", "manual row on the linked Patreon email", []giverRow{{3, man("pm@x"), false}}},
+		{"acct@y", "", "no Patreon id: no manual row", nil},
+	} {
+		if r := giverTier(t, db, c.email, c.pid); !reflect.DeepEqual(r, c.want) {
+			t.Errorf("%s (%q, pid %q): %+v, want %+v", c.why, c.email, c.pid, r, c.want)
+		}
 	}
-	giver := func(email string) []row {
-		var r []row
-		if _, err := db.Query(&r, `SELECT tier_id AS tier, payer_key AS key, unlimited FROM pass.giver_tier(NULLIF(?, ''), NULLIF(?, ''))`, email, ""); err != nil {
+}
+
+func TestPassMonthlyLimit(t *testing.T) {
+	for tier, want := range map[string]int{"silver": 3, "gold": 5, "sparkling": 5, "bronze": 0, "free": 0, "diamond": 0, "": 0} {
+		if got := passMonthlyLimit(tier); got != want {
+			t.Errorf("%q: %d, want %d", tier, got, want)
+		}
+	}
+}
+
+// Down of migration 10 restores migration 9's rule: manual rows give nothing, .invalid still gives as tech:.
+func TestPassMigration10Down(t *testing.T) {
+	db := passTestDB(t)
+	seedManual(t, db, "m@x", 3, nil)
+	seedManual(t, db, "g@webtor.invalid", 2, nil)
+	man, tech := "manual:"+fpHex(t, db, "m@x"), giverRow{2, "tech:" + fpHex(t, db, "g@webtor.invalid"), true}
+	payer := func(key string) int {
+		t.Helper()
+		var n int
+		if _, err := db.QueryOne(pg.Scan(&n), `SELECT pass.payer_paid_tier(?)`, key); err != nil {
 			t.Fatal(err)
 		}
-		return r
+		return n
 	}
-	if r := giver("a@x"); len(r) != 1 || r[0] != (row{2, "patreon:P1", false}) {
-		t.Errorf("a@x: %+v", r)
-	}
-	if r := giver("G@webtor.invalid"); len(r) != 1 || r[0] != (row{2, "tech:" + fpHex(t, db, "g@webtor.invalid"), true}) {
-		t.Errorf("g: %+v", r)
-	}
-	for _, e := range []string{"m@x", "old@webtor.invalid"} {
-		if r := giver(e); len(r) != 0 {
-			t.Errorf("%s: %+v", e, r)
+	check := func(stage string, wantMan []giverRow, wantPayer int) {
+		t.Helper()
+		if r := giverTier(t, db, "m@x", ""); !reflect.DeepEqual(r, wantMan) {
+			t.Errorf("%s: manual giver %+v, want %+v", stage, r, wantMan)
+		}
+		if r := giverTier(t, db, "g@webtor.invalid", ""); len(r) != 1 || r[0] != tech {
+			t.Errorf("%s: tech giver %+v", stage, r)
+		}
+		if n := payer(man); n != wantPayer {
+			t.Errorf("%s: payer_paid_tier(manual:) = %d, want %d", stage, n, wantPayer)
 		}
 	}
+	check("up", []giverRow{{3, man, false}}, 3)
+	applySQL(t, db, "10_pass_manual_givers.tx.down.sql")
+	check("down", nil, 0)
+	applySQL(t, db, "10_pass_manual_givers.tx.up.sql")
+	check("up again", []giverRow{{3, man, false}}, 3)
 }
 
 // ---- Task 3: Pass service, transport, POST /pass/giver ----
@@ -471,6 +556,26 @@ func TestPassGiver(t *testing.T) {
 		if c, _ := passDo(t, bad, "POST", "/pass/giver", `{"user_id":"u1","email":"a@x"}`); c != 503 {
 			t.Errorf("PASS_TIER=%s: %d, want 503", tier, c)
 		}
+	}
+}
+
+func TestPassGiverManual(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedManual(t, db, "ms@x", 2, nil)
+	seedManual(t, db, "mg@x", 3, nil)
+	seedManual(t, db, "spark@x", 6, nil)
+	seedManual(t, db, "mb@x", 1, nil)
+	if got, want := giver(t, p, "us", "ms@x", ""), (passGiverResponse{State: "active", TierID: 2, Limit: 3, Links: []passLink{}}); !reflect.DeepEqual(got, want) {
+		t.Errorf("manual silver: %+v", got)
+	}
+	if got := giver(t, p, "ug", "mg@x", ""); got.State != "active" || got.TierID != 3 || got.Limit != 5 || got.Unlimited {
+		t.Errorf("manual gold: %+v", got)
+	}
+	if got := giver(t, p, "usp", "spark@x", ""); got.State != "active" || got.TierID != 6 || got.Limit != 5 || got.Unlimited {
+		t.Errorf("manual sparkling: %+v", got)
+	}
+	if got := giver(t, p, "ub", "mb@x", ""); got.State != "none" || got.TierID != 1 || got.Limit != 0 || got.Links == nil || len(got.Links) != 0 {
+		t.Errorf("manual bronze: %+v", got)
 	}
 }
 
@@ -692,6 +797,22 @@ func TestPassCreateLinkLimit(t *testing.T) {
 	st, ok, reason, _ := createLink(t, p, newLinkID(), "u6", "other@x", "P5")
 	if st != 200 || ok || reason != "limit" {
 		t.Errorf("4th link of the payer: %d %v %q", st, ok, reason)
+	}
+}
+
+func TestPassCreateLinkManualLimit(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedManual(t, db, "ms@x", 2, nil)
+	for i := 0; i < 3; i++ {
+		mustLink(t, p, "us", "ms@x")
+	}
+	wantRefusal(t, p, "us", "ms@x", "limit")
+	var keys []string
+	if _, err := db.Query(&keys, `SELECT DISTINCT giver_payer_key FROM pass.link`); err != nil {
+		t.Fatal(err)
+	}
+	if want := "manual:" + fpHex(t, db, "ms@x"); len(keys) != 1 || keys[0] != want {
+		t.Errorf("payer keys %v, want [%s]", keys, want)
 	}
 }
 

@@ -40,8 +40,8 @@ type passRedeemRow struct {
 
 const passNewPersonWindow = 7 * 24 * time.Hour
 
-// recipientRefusal runs checks 6–10 in order; "" = passed.
-func recipientRefusal(ctx context.Context, tx *pg.Tx, l passRedeemRow, req passRedeemRequest, maxActive int) (string, error) {
+// recipientRefusal runs checks 6–9 in order; "" = passed.
+func recipientRefusal(ctx context.Context, tx *pg.Tx, l passRedeemRow, req passRedeemRequest) (string, error) {
 	// 6: a new person
 	if !req.AccountFirstSeenAt.After(l.CreatedAt.Add(-passNewPersonWindow)) {
 		return "not_new", nil
@@ -86,20 +86,6 @@ func recipientRefusal(ctx context.Context, tx *pg.Tx, l passRedeemRow, req passR
 	}
 	if held >= l.PassTierID {
 		return "has_tier", nil
-	}
-	// 10: the ceiling of active gifted passes
-	if maxActive > 0 {
-		// ponytail: global lock serialises redeems while a ceiling is set; per-shard counters if redeem rate ever matters
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?, 0)`, passLockKey); err != nil {
-			return "", errors.Wrap(err, "failed to lock the ceiling")
-		}
-		var n int
-		if _, err := tx.QueryOneContext(ctx, pg.Scan(&n), `SELECT count(*) FROM pass.link WHERE redeemed_at IS NOT NULL AND revoked_at IS NULL AND pass_expires_at > now()`); err != nil {
-			return "", errors.Wrap(err, "failed to count active passes")
-		}
-		if n >= maxActive {
-			return "capacity", nil
-		}
 	}
 	return "", nil
 }
@@ -182,8 +168,8 @@ func (s *Pass) handleRedeem(w http.ResponseWriter, r *http.Request) {
 				return passRefusal("self")
 			}
 		}
-		// 6–10
-		code, err := recipientRefusal(ctx, tx, row, req, s.cfg.MaxActive)
+		// 6–9
+		code, err := recipientRefusal(ctx, tx, row, req)
 		if err != nil {
 			return err
 		}

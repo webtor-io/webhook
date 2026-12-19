@@ -20,16 +20,14 @@ import (
 )
 
 const (
-	passTierFlag      = "pass-tier"
-	passDaysFlag      = "pass-days"
-	passMaxActiveFlag = "pass-max-active"
+	passTierFlag = "pass-tier"
+	passDaysFlag = "pass-days"
 )
 
 // PassConfig holds Friends Pass settings. Passes are on only when Tier is set.
 type PassConfig struct {
-	Tier      string // PASS_TIER: lower + TrimSpace; "" = Friends Pass is not configured
-	Days      int    // PASS_DAYS: 1…365
-	MaxActive int    // PASS_MAX_ACTIVE: 0 = no ceiling
+	Tier string // PASS_TIER: lower + TrimSpace; "" = Friends Pass is not configured
+	Days int    // PASS_DAYS: 1…365
 }
 
 func (c PassConfig) Enabled() bool { return c.Tier != "" }
@@ -38,15 +36,14 @@ func RegisterPassFlags(f []cli.Flag) []cli.Flag {
 	return append(f,
 		cli.StringFlag{Name: passTierFlag, Usage: "Friends Pass tier; empty disables passes", EnvVar: "PASS_TIER", Value: ""},
 		cli.IntFlag{Name: passDaysFlag, Usage: "Friends Pass term in days (1-365)", EnvVar: "PASS_DAYS", Value: 0},
-		cli.IntFlag{Name: passMaxActiveFlag, Usage: "Friends Pass ceiling of active passes, 0 = none", EnvVar: "PASS_MAX_ACTIVE", Value: 0},
 	)
 }
 
 func NewPassConfig(c *cli.Context) (PassConfig, error) {
-	return newPassConfig(c.String(passTierFlag), c.Int(passDaysFlag), c.Int(passMaxActiveFlag))
+	return newPassConfig(c.String(passTierFlag), c.Int(passDaysFlag))
 }
 
-func newPassConfig(tier string, days, maxActive int) (PassConfig, error) {
+func newPassConfig(tier string, days int) (PassConfig, error) {
 	tier = strings.ToLower(strings.TrimSpace(tier))
 	if tier == "" {
 		return PassConfig{}, nil
@@ -54,10 +51,7 @@ func newPassConfig(tier string, days, maxActive int) (PassConfig, error) {
 	if days < 1 || days > 365 {
 		return PassConfig{}, errors.Errorf("PASS_DAYS=%d is outside 1…365 while PASS_TIER is set", days)
 	}
-	if maxActive < 0 {
-		return PassConfig{}, errors.Errorf("PASS_MAX_ACTIVE=%d must be 0 (no ceiling) or more", maxActive)
-	}
-	return PassConfig{Tier: tier, Days: days, MaxActive: maxActive}, nil
+	return PassConfig{Tier: tier, Days: days}, nil
 }
 
 // passLockKey is the first key of every two-key pg_advisory_xact_lock taken by passes ("pass").
@@ -111,12 +105,13 @@ func passTierID(ctx context.Context, db orm.DB, name string) (int, error) {
 	return id, errors.Wrap(err, "failed to resolve pass tier")
 }
 
-// passMonthlyLimit: links per UTC month by the giver's tier name.
+// passMonthlyLimit: links per UTC month by the giver's tier name. sparkling is a
+// manual-only tier above gold; it gives as gold.
 func passMonthlyLimit(tierName string) int {
 	switch tierName {
 	case "silver":
 		return 3
-	case "gold":
+	case "gold", "sparkling":
 		return 5
 	}
 	return 0
@@ -244,7 +239,7 @@ func (g *passGiver) canGive(passTier int) bool {
 	return g.TierID >= passTier && (g.Unlimited || passMonthlyLimit(g.Name) > 0)
 }
 
-// passGiverRow returns the payer behind the email / Patreon id, or nil if nobody pays.
+// passGiverRow returns the giver (a payer or a manual holder) behind the email / Patreon id, or nil.
 func passGiverRow(ctx context.Context, db orm.DB, email, patreonID string) (*passGiver, error) {
 	var g []passGiver
 	_, err := db.QueryContext(ctx, &g, `
