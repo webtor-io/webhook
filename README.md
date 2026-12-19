@@ -100,8 +100,8 @@ membership on the gift tier. Called by web-ui only.
 
 Who may give: whoever holds now — through Patreon, crypto or a row in
 `manual.member` — a tier not below `PASS_TIER` (silver at launch) that has a
-monthly limit (silver 3, gold 5, sparkling 5), or a `.invalid` test giver (no
-limit) on such a tier. Sparkling is a manual-only tier above gold; it gives as
+monthly limit (silver 3, gold 5, sparkling 5), or a `.invalid` test giver on a
+tier not below `PASS_TIER` (no limit). Sparkling is a manual-only tier above gold; it gives as
 gold. The limit counts links per UTC calendar month under the payer key the
 link is stored under: `patreon:<user_id>`, `email:<hex fp>` (crypto, or a
 patron without a Patreon id), `manual:<hex fp>` — the `manual.member` rows of
