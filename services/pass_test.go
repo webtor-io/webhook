@@ -537,8 +537,8 @@ func TestPassGiver(t *testing.T) {
 	if got := giver(t, p, "u3", "gold@x", ""); got.Limit != 5 || got.State != "active" || got.TierID != 3 {
 		t.Errorf("gold: %+v", got)
 	}
-	if got := giver(t, p, "ug", "g@webtor.invalid", ""); got.State != "active" || !got.Unlimited || got.Limit != 0 {
-		t.Errorf("tech: %+v", got)
+	if got := giver(t, p, "ug", "g@webtor.invalid", ""); got.State != "active" || got.Limit != 3 {
+		t.Errorf("tech silver: %+v", got)
 	}
 	if got := giver(t, p, "ub", "b@x", ""); got.State != "none" || got.TierID != 1 || got.Limit != 0 || got.Links == nil {
 		t.Errorf("bronze: %+v", got)
@@ -568,10 +568,10 @@ func TestPassGiverManual(t *testing.T) {
 	if got, want := giver(t, p, "us", "ms@x", ""), (passGiverResponse{State: "active", TierID: 2, Limit: 3, Links: []passLink{}}); !reflect.DeepEqual(got, want) {
 		t.Errorf("manual silver: %+v", got)
 	}
-	if got := giver(t, p, "ug", "mg@x", ""); got.State != "active" || got.TierID != 3 || got.Limit != 5 || got.Unlimited {
+	if got := giver(t, p, "ug", "mg@x", ""); got.State != "active" || got.TierID != 3 || got.Limit != 5 {
 		t.Errorf("manual gold: %+v", got)
 	}
-	if got := giver(t, p, "usp", "spark@x", ""); got.State != "active" || got.TierID != 6 || got.Limit != 5 || got.Unlimited {
+	if got := giver(t, p, "usp", "spark@x", ""); got.State != "active" || got.TierID != 6 || got.Limit != 5 {
 		t.Errorf("manual sparkling: %+v", got)
 	}
 	if got := giver(t, p, "ub", "mb@x", ""); got.State != "none" || got.TierID != 1 || got.Limit != 0 || got.Links == nil || len(got.Links) != 0 {
@@ -781,11 +781,6 @@ func TestPassCreateLinkLimit(t *testing.T) {
 	}
 	wantRefusal(t, gold, "u3", "gold@x", "limit")
 
-	seedManual(t, db, "g@webtor.invalid", 2, nil)
-	for i := 0; i < 10; i++ {
-		mustLink(t, p, "ug", "g@webtor.invalid")
-	}
-
 	// the limit belongs to the payer, not to the account
 	seedPatron(t, db, "P5", "e@x", 2, 5, false)
 	mustLink(t, p, "u5", "e@x")
@@ -798,6 +793,38 @@ func TestPassCreateLinkLimit(t *testing.T) {
 	if st != 200 || ok || reason != "limit" {
 		t.Errorf("4th link of the payer: %d %v %q", st, ok, reason)
 	}
+}
+
+// .invalid test givers give with their tier's limit, counted under their own tech: key.
+func TestPassTechGiverLimited(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedManual(t, db, "gg@webtor.invalid", 3, nil)
+	if got := giver(t, p, "ug", "gg@webtor.invalid", ""); got.State != "active" || got.TierID != 3 || got.Limit != 5 {
+		t.Errorf("tech gold: %+v", got)
+	}
+	if _, out := passDo(t, p, "POST", "/pass/giver", `{"user_id":"ug","email":"gg@webtor.invalid"}`); strings.Contains(string(out), "unlimited") {
+		t.Errorf("giver JSON carries unlimited: %s", out)
+	}
+	for i := 0; i < 5; i++ {
+		mustLink(t, p, "ug", "gg@webtor.invalid")
+	}
+	wantRefusal(t, p, "ug", "gg@webtor.invalid", "limit")
+	var keys []string
+	if _, err := db.Query(&keys, `SELECT DISTINCT giver_payer_key FROM pass.link`); err != nil {
+		t.Fatal(err)
+	}
+	if want := "tech:" + fpHex(t, db, "gg@webtor.invalid"); len(keys) != 1 || keys[0] != want {
+		t.Errorf("payer keys %v, want [%s]", keys, want)
+	}
+	// a tier at or above the pass tier without a monthly limit gives nothing, test account or not
+	if _, err := db.Exec(`INSERT INTO public.tier (tier_id, name) VALUES (4, 'platinum')`); err != nil {
+		t.Fatal(err)
+	}
+	seedManual(t, db, "gp@webtor.invalid", 4, nil)
+	if got := giver(t, p, "up", "gp@webtor.invalid", ""); got.State != "none" || got.Limit != 0 {
+		t.Errorf("tech platinum: %+v", got)
+	}
+	wantRefusal(t, p, "up", "gp@webtor.invalid", "not_paying")
 }
 
 func TestPassCreateLinkManualLimit(t *testing.T) {
@@ -1004,8 +1031,15 @@ func TestPassCreateLinkConcurrentOtherUser(t *testing.T) {
 
 func peek(t *testing.T, p *Pass, code, userID string) (status int, r passPeekResponse, reason string) {
 	t.Helper()
-	body, _ := json.Marshal(passPeekRequest{Code: code, UserID: userID})
+	status, r, reason, _ = peekAs(t, p, passPeekRequest{Code: code, UserID: userID})
+	return
+}
+
+func peekAs(t *testing.T, p *Pass, req passPeekRequest) (status int, r passPeekResponse, reason, raw string) {
+	t.Helper()
+	body, _ := json.Marshal(req)
 	status, out := passDo(t, p, "POST", "/pass/peek", string(body))
+	raw = string(out)
 	if status != 200 {
 		return
 	}

@@ -412,6 +412,86 @@ func TestPassRedeemRecipientChecks(t *testing.T) {
 	wantRedeemRefusal(t, p, r, "not_new")
 }
 
+// Peek answers the visitor's refusal before the button: checks 5–9, never check 4.
+func TestPassPeekRefusal(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	fresh := func() string { _, code := insertLink(t, db, "patreon:P1", "u1", time.Now()); return code }
+	visitor := func(code, uid, email string) passPeekRequest {
+		return passPeekRequest{Code: code, UserID: uid, Email: email, AccountFirstSeenAt: time.Now()}
+	}
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	want := func(why string, r passPeekRequest, refusal string) {
+		t.Helper()
+		st, resp, reason, raw := peekAs(t, p, r)
+		if st != 200 || !resp.OK || reason != "" || resp.Refusal != refusal || (refusal == "" && strings.Contains(raw, "refusal")) {
+			t.Errorf("%s: %d %s, want refusal %q", why, st, raw, refusal)
+		}
+	}
+	code := fresh()
+	want("a new visitor", visitor(code, "u5", "new@x"), "")
+	// 5
+	want("the giver's account", visitor(code, "u1", "other@x"), "self")
+	want("the giver's payer by email", visitor(code, "u9", " A@x"), "self")
+	r := visitor(code, "u9", "z@x")
+	r.PatreonUserID = "P1"
+	want("the giver's payer by Patreon id", r, "self")
+	// 6
+	r = visitor(code, "u5", "new@x")
+	r.AccountFirstSeenAt = old
+	want("not new", r, "not_new")
+	// 7
+	if st, resp, reason := redeem(t, p, redeemReq(fresh(), "u6", "dup@x")); st != 200 || !resp.OK {
+		t.Fatalf("redeem dup: %d %+v %q", st, resp, reason)
+	}
+	want("one pass per email", visitor(code, "u7", " Dup@X"), "already_received")
+	// 8
+	storeAttrs(t, db, "", `{"email":"h1@x","is_free_trial":true}`)
+	want("patreon history", visitor(code, "u7", "h1@x"), "patreon_history")
+	// 9
+	seedManual(t, db, "man@x", 2, nil)
+	want("holds a tier", visitor(code, "u8", "man@x"), "has_tier")
+
+	// only with user_id, email and first-seen; each base below would be refused
+	base := visitor(code, "u1", "a@x")
+	base.AccountFirstSeenAt = old
+	for name, mut := range map[string]func(*passPeekRequest){
+		"no first seen": func(r *passPeekRequest) { r.AccountFirstSeenAt = time.Time{} },
+		"no user":       func(r *passPeekRequest) { r.UserID = "" },
+		"no email":      func(r *passPeekRequest) { r.Email = "" },
+	} {
+		r := base
+		mut(&r)
+		want(name, r, "")
+	}
+	// only on an active link
+	for _, q := range []string{
+		`UPDATE pass.link SET redeemed_at = now(), recipient_user_id = 'u3', recipient_fp = pass.fp('r3@x'), pass_expires_at = now() + interval '14 days' WHERE code = ?`,
+		`UPDATE pass.link SET expires_at = now() - interval '1 second' WHERE code = ?`,
+		`UPDATE pass.link SET revoked_at = now() WHERE code = ?`,
+	} {
+		c := fresh()
+		if _, err := db.Exec(q, c); err != nil {
+			t.Fatal(err)
+		}
+		r := base
+		r.Code = c
+		st, resp, _, raw := peekAs(t, p, r)
+		if st != 200 || resp.State == "active" || strings.Contains(raw, "refusal") {
+			t.Errorf("%s: %d %s, want no refusal", q, st, raw)
+		}
+	}
+	// check 4 is never answered: a giver who stopped paying is not revealed
+	seedPatron(t, db, "P2", "b@x", 2, 5, false)
+	_, c2 := insertLink(t, db, "patreon:P2", "u2", time.Now())
+	if _, err := db.Exec(`DELETE FROM patreon."member" WHERE user_id = 'P2'`); err != nil {
+		t.Fatal(err)
+	}
+	want("giver not paying, third party", visitor(c2, "u5", "new@x"), "")
+	want("giver not paying, the giver", visitor(c2, "u2", "b@x"), "self")
+	wantRedeemRefusal(t, p, redeemReq(c2, "u5", "new@x"), "giver_not_paying")
+}
+
 func TestPassRedeemSameEmailRace(t *testing.T) {
 	p, db, _ := newTestPass(t, testPassCfg)
 	seedPatron(t, db, "P1", "a@x", 2, 5, false)

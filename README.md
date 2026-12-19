@@ -100,13 +100,14 @@ membership on the gift tier. Called by web-ui only.
 
 Who may give: whoever holds now — through Patreon, crypto or a row in
 `manual.member` — a tier not below `PASS_TIER` (silver at launch) that has a
-monthly limit (silver 3, gold 5, sparkling 5), or a `.invalid` test giver on a
-tier not below `PASS_TIER` (no limit). Sparkling is a manual-only tier above gold; it gives as
+monthly limit (silver 3, gold 5, sparkling 5). Sparkling is a manual-only tier above gold; it gives as
 gold. The limit counts links per UTC calendar month under the payer key the
 link is stored under: `patreon:<user_id>`, `email:<hex fp>` (crypto, or a
 patron without a Patreon id), `manual:<hex fp>` — the `manual.member` rows of
 one email (the account's email or its linked Patreon email) — and
-`tech:<hex fp>` (`.invalid`); limits apply to every key but `tech:`. With
+`tech:<hex fp>`, a `manual.member` row on a `.invalid` email (a test account).
+Test accounts give like everyone else: their tier's limit, counted under
+their own `tech:` key; nothing is unlimited. With
 several sources the highest tier wins, on a tie a paid source. At redeem the
 source behind the key must still hold the link's tier (`giver_not_paying`
 otherwise). Metrics: `manual:` is a separate source — its recipients count,
@@ -114,7 +115,13 @@ its givers are not payers; `tech:` is excluded everywhere.
 
 - `POST /pass/giver` — what the giver may do and their links
 - `PUT /pass/link/{link_id}` — create a link (idempotent per caller-supplied uuid)
-- `POST /pass/peek` — look a link up by code
+- `POST /pass/peek` — look a link up by code. With the visitor's `user_id`,
+  `email` and `account_first_seen_at` (RFC 3339; `patreon_user_id` optional)
+  an active link also answers `refusal`: the code redeem would refuse this
+  visitor with by checks 5–9 (`self`, `not_new`, `already_received`,
+  `patreon_history`, `has_tier`), through the same code as redeem. Absent when
+  none applies or a field is missing. Never `giver_not_paying`: peek does not
+  reveal whether the giver still pays. Advisory — redeem checks everything again.
 - `POST /pass/redeem` — activate a link for a user
 - `POST /pass/ending` — every redeemed, unrevoked pass whose `pass_expires_at` falls in `[from, to)`: `recipient_user_id`, `pass_expires_at`, `tier_name`
 
@@ -137,6 +144,7 @@ settings never alters links already given.
 
 Never run `migrate down` past 9 in production: `9_pass.tx.down.sql` drops schema `pass` — every link, every active pass and the one-gift-per-email history. Roll back by image (the schema stays) and stop gifts with the web-ui flag `FRIENDS_PASS` (active passes run out their term).
 Down of 10 (`10_pass_manual_givers`) is safe — it only restores 9's functions — but links under `manual:` keys then fail check 4 (`giver_not_paying`) until it is up again.
+`pass.giver_tier` still returns the column `unlimited`; this code no longer reads it, so rolling the image back alone makes `.invalid` givers unlimited again. The column goes with the next migration that replaces `pass.giver_tier`.
 
 A refusal is HTTP 200 `{"ok":false,"reason":"<code>"}`. Codes: `not_paying`,
 `limit` (link creation); `not_found`, `expired`, `used`, `giver_not_paying`,

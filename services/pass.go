@@ -136,12 +136,11 @@ type passLink struct {
 }
 
 type passGiverResponse struct {
-	State     string     `json:"state"`
-	TierID    int        `json:"tier_id"`
-	Limit     int        `json:"limit"`
-	Unlimited bool       `json:"unlimited"`
-	Used      int        `json:"used"`
-	Links     []passLink `json:"links"`
+	State  string     `json:"state"`
+	TierID int        `json:"tier_id"`
+	Limit  int        `json:"limit"`
+	Used   int        `json:"used"`
+	Links  []passLink `json:"links"`
 }
 
 // passStateSQL derives a link's state; shared by the giver's list and peek so they cannot drift.
@@ -200,10 +199,9 @@ func (s *Pass) handleGiver(w http.ResponseWriter, r *http.Request) {
 	active := false
 	if g != nil {
 		resp.TierID = g.TierID
-		resp.Unlimited = g.Unlimited
 		active = g.canGive(passTier)
 		where, args = "l.giver_payer_key = ? OR l.giver_user_id = ?", []any{g.PayerKey, req.UserID}
-		if active && !g.Unlimited {
+		if active {
 			resp.Limit = passMonthlyLimit(g.Name)
 		}
 		resp.Used, err = passUsed(ctx, s.db, g.PayerKey)
@@ -228,22 +226,23 @@ func (s *Pass) handleGiver(w http.ResponseWriter, r *http.Request) {
 }
 
 type passGiver struct {
-	TierID    int
-	PayerKey  string
-	Unlimited bool
-	Name      string
+	TierID   int
+	PayerKey string
+	Name     string
 }
 
-// canGive: the payer's tier reaches the pass tier and has a monthly allowance (or is unlimited).
+// canGive: the payer's tier reaches the pass tier and has a monthly allowance; .invalid test givers too.
 func (g *passGiver) canGive(passTier int) bool {
-	return g.TierID >= passTier && (g.Unlimited || passMonthlyLimit(g.Name) > 0)
+	return g.TierID >= passTier && passMonthlyLimit(g.Name) > 0
 }
 
 // passGiverRow returns the giver (a payer or a manual holder) behind the email / Patreon id, or nil.
 func passGiverRow(ctx context.Context, db orm.DB, email, patreonID string) (*passGiver, error) {
 	var g []passGiver
+	// ponytail: giver_tier's unlimited column is dead (test givers have their tier's limit) but kept,
+	// so an image rollback restores the old rule alone; it goes with the next migration that replaces pass.giver_tier.
 	_, err := db.QueryContext(ctx, &g, `
-		SELECT g.tier_id, g.payer_key, g.unlimited, COALESCE(t.name, '') AS name
+		SELECT g.tier_id, g.payer_key, COALESCE(t.name, '') AS name
 		FROM pass.giver_tier(?, NULLIF(?, '')) g
 		LEFT JOIN tier t ON t.tier_id = g.tier_id`, email, patreonID)
 	if err != nil || len(g) == 0 {
@@ -359,14 +358,12 @@ func (s *Pass) handleLink(w http.ResponseWriter, r *http.Request) {
 		if n > 0 {
 			return nil
 		}
-		if !g.Unlimited {
-			used, err := passUsed(ctx, tx, g.PayerKey)
-			if err != nil {
-				return err
-			}
-			if used >= passMonthlyLimit(g.Name) {
-				return passRefusal("limit")
-			}
+		used, err := passUsed(ctx, tx, g.PayerKey)
+		if err != nil {
+			return err
+		}
+		if used >= passMonthlyLimit(g.Name) {
+			return passRefusal("limit")
 		}
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO pass.link (link_id, code, giver_payer_key, giver_user_id, giver_tier_id, pass_tier_id, pass_days, expires_at)
@@ -408,10 +405,8 @@ func (s *Pass) writeLink(w http.ResponseWriter, ctx context.Context, id string, 
 	writeJSON(w, passLinkResponse{OK: true, Link: &links[0]})
 }
 
-type passPeekRequest struct {
-	Code   string `json:"code"`
-	UserID string `json:"user_id"`
-}
+// passPeekRequest has redeem's fields; at peek all but code are optional.
+type passPeekRequest passRedeemRequest
 
 type passPeekResponse struct {
 	OK            bool       `json:"ok"`
@@ -422,12 +417,15 @@ type passPeekResponse struct {
 	Days          int        `json:"days"`
 	Mine          bool       `json:"mine"`
 	PassExpiresAt *time.Time `json:"pass_expires_at"`
+	Refusal       string     `json:"refusal,omitempty"`
 }
 
 // normalizePassCode is shared by peek and redeem: codes are matched upper-case, without padding spaces.
 func normalizePassCode(s string) string { return strings.ToUpper(strings.TrimSpace(s)) }
 
 // handlePeek reports a link's state and its own tier/term. It never reveals whether the giver still pays.
+// For a signed-in visitor (user_id, email and account_first_seen_at all given) an active link also
+// carries the refusal redeem would answer by checks 5–9; advisory, redeem checks again.
 func (s *Pass) handlePeek(w http.ResponseWriter, r *http.Request) {
 	var req passPeekRequest
 	code := ""
@@ -446,10 +444,14 @@ func (s *Pass) handlePeek(w http.ResponseWriter, r *http.Request) {
 		Days            int
 		RecipientUserID string
 		PassExpiresAt   *time.Time
+		GiverUserID     string
+		GiverPayerKey   string
+		CreatedAt       time.Time
 	}
 	_, err := s.db.QueryContext(r.Context(), &rows, `
 		SELECT `+passStateSQL+` AS state, l.expires_at, l.pass_tier_id AS tier_id, t.name AS tier_name,
-		       l.pass_days AS days, COALESCE(l.recipient_user_id, '') AS recipient_user_id, l.pass_expires_at
+		       l.pass_days AS days, COALESCE(l.recipient_user_id, '') AS recipient_user_id, l.pass_expires_at,
+		       l.giver_user_id, l.giver_payer_key, l.created_at
 		FROM pass.link l
 		LEFT JOIN tier t ON t.tier_id = l.pass_tier_id
 		WHERE l.code = ?`, code)
@@ -472,6 +474,15 @@ func (s *Pass) handlePeek(w http.ResponseWriter, r *http.Request) {
 	if l.State == "redeemed" && req.UserID != "" && l.RecipientUserID == req.UserID {
 		resp.Mine = true
 		resp.PassExpiresAt = l.PassExpiresAt
+	}
+	if l.State == "active" && req.UserID != "" && req.Email != "" && !req.AccountFirstSeenAt.IsZero() {
+		row := passRedeemRow{GiverUserID: l.GiverUserID, GiverPayerKey: l.GiverPayerKey, PassTierID: l.TierID, CreatedAt: l.CreatedAt}
+		resp.Refusal, err = recipientRefusal(r.Context(), s.db, row, passRedeemRequest(req))
+		if err != nil {
+			log.WithError(err).Error("pass peek: refusal")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 	}
 	writeJSON(w, resp)
 }
