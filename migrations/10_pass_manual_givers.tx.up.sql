@@ -2,11 +2,12 @@
 -- A non-.invalid manual row of Silver or higher gives with the payers' monthly
 -- limit, counted per email under the key 'manual:<hex pass.fp(email)>'; check 4 at
 -- redeem needs that row still active. The row is found by the account's email or
--- by the email of its linked Patreon account, as claims find it (public.claim). .invalid rows stay test givers without a
--- limit under 'tech:'. pass.paid_tier ("really pays") is unchanged: manual is not
--- in it. CREATE OR REPLACE keeps the owner and grants set by migration 9.
+-- by the email of its linked Patreon account, as claims find it (public.claim).
+-- .invalid rows stay test givers without a limit under 'tech:'. pass.paid_tier
+-- ("really pays") is unchanged: manual is not in it. CREATE OR REPLACE keeps the
+-- owner and grants set by migration 9.
 
--- Current tier of a payer key; 0 = does not pay (manual: = the active non-.invalid row).
+-- Current tier of a payer key; 0 = does not pay (manual: = the active non-.invalid rows of one email).
 CREATE OR REPLACE FUNCTION pass.payer_paid_tier(_payer_key text) RETURNS smallint LANGUAGE plpgsql STABLE AS $$
 DECLARE
     _t smallint;
