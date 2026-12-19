@@ -226,6 +226,7 @@ func TestPassRedeemManualGiver(t *testing.T) {
 	p, db, _ := newTestPass(t, testPassCfg)
 	seedManual(t, db, "mg@x", 3, nil)
 	l := mustLink(t, p, "ug", "mg@x")
+	wantRedeemRefusal(t, p, redeemReq(l.Code, "ug2", "mg@x"), "self") // another account on the giver's email
 	if st, r, reason := redeem(t, p, redeemReq(l.Code, "u2", "f@x")); st != 200 || !r.OK {
 		t.Fatalf("manual gold giver: %d %+v %q", st, r, reason)
 	}

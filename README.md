@@ -98,18 +98,19 @@ Empty `NOWPAYMENTS_API_KEY` disables invoice creation at the provider.
 A giver gives a link; the recipient redeems it for a time-limited
 membership on the gift tier. Called by web-ui only.
 
-Who may give: anyone who holds Silver or higher now — a payer (Patreon or
-crypto) or a row in `manual.member`; Bronze never gives. Rows with an
-`.invalid` email are test givers without a limit. Links per UTC calendar
-month: silver 3, gold 5, sparkling 5 (a manual-only tier above gold, gives as
-gold). The limit belongs to the payer key the link is stored under:
-`patreon:<user_id>`, `email:<hex fp>` (crypto, or a patron without a Patreon
-id), `manual:<hex fp>` (one `manual.member` row) and `tech:<hex fp>`
-(`.invalid`). With several sources the highest tier wins, on a tie a paid
-source. At redeem the source behind the key must still hold the link's tier
-(`giver_not_paying` otherwise). Metrics: `manual:` is a separate source —
-its recipients count, its givers are not payers; `tech:` is excluded
-everywhere.
+Who may give: whoever holds now — through Patreon, crypto or a row in
+`manual.member` — a tier not below `PASS_TIER` (silver at launch) that has a
+monthly limit (silver 3, gold 5, sparkling 5), or a `.invalid` test giver (no
+limit) on such a tier. Sparkling is a manual-only tier above gold; it gives as
+gold. The limit counts links per UTC calendar month under the payer key the
+link is stored under: `patreon:<user_id>`, `email:<hex fp>` (crypto, or a
+patron without a Patreon id), `manual:<hex fp>` — the `manual.member` rows of
+one email (the account's email or its linked Patreon email) — and
+`tech:<hex fp>` (`.invalid`); limits apply to every key but `tech:`. With
+several sources the highest tier wins, on a tie a paid source. At redeem the
+source behind the key must still hold the link's tier (`giver_not_paying`
+otherwise). Metrics: `manual:` is a separate source — its recipients count,
+its givers are not payers; `tech:` is excluded everywhere.
 
 - `POST /pass/giver` — what the giver may do and their links
 - `PUT /pass/link/{link_id}` — create a link (idempotent per caller-supplied uuid)

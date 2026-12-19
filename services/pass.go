@@ -245,7 +245,7 @@ func (g *passGiver) canGive(passTier int) bool {
 	return g.TierID >= passTier && (g.Unlimited || passMonthlyLimit(g.Name) > 0)
 }
 
-// passGiverRow returns the payer behind the email / Patreon id, or nil if nobody pays.
+// passGiverRow returns the giver (a payer or a manual holder) behind the email / Patreon id, or nil.
 func passGiverRow(ctx context.Context, db orm.DB, email, patreonID string) (*passGiver, error) {
 	var g []passGiver
 	_, err := db.QueryContext(ctx, &g, `

@@ -300,6 +300,7 @@ func TestPassPayerPaidTier(t *testing.T) {
 	seedManual(t, db, "g@webtor.invalid", 2, nil)
 	seedManual(t, db, "old@webtor.invalid", 2, &yesterday)
 	seedManual(t, db, "mold@x", 2, &yesterday)
+	seedManual(t, db, " Mixed@X ", 2, nil)
 	for key, want := range map[string]int{
 		"patreon:P1":                                 2,
 		"email:" + fpHex(t, db, "c@x"):               3,
@@ -310,9 +311,10 @@ func TestPassPayerPaidTier(t *testing.T) {
 		"manual:" + fpHex(t, db, "m@x"):              3, // active manual Gold
 		"manual:" + fpHex(t, db, "mold@x"):           0, // expired
 		"manual:" + fpHex(t, db, "g@webtor.invalid"): 0, // .invalid is tech:, never manual:
-		"manual:zz":    0, // bad hex
-		"patreon:nope": 0,
-		"bogus":        0,
+		"manual:" + fpHex(t, db, "mixed@x"):          2, // stored as " Mixed@X "
+		"manual:zz":                                  0, // bad hex
+		"patreon:nope":                               0,
+		"bogus":                                      0,
 	} {
 		var got int
 		if _, err := db.QueryOne(pg.Scan(&got), `SELECT pass.payer_paid_tier(?)`, key); err != nil || got != want {
@@ -327,10 +329,10 @@ type giverRow struct {
 	Unlimited bool
 }
 
-func giverTier(t *testing.T, db *pg.DB, email string) []giverRow {
+func giverTier(t *testing.T, db *pg.DB, email, pid string) []giverRow {
 	t.Helper()
 	var r []giverRow
-	if _, err := db.Query(&r, `SELECT tier_id AS tier, payer_key AS key, unlimited FROM pass.giver_tier(NULLIF(?, ''), NULLIF(?, ''))`, email, ""); err != nil {
+	if _, err := db.Query(&r, `SELECT tier_id AS tier, payer_key AS key, unlimited FROM pass.giver_tier(NULLIF(?, ''), NULLIF(?, ''))`, email, pid); err != nil {
 		t.Fatal(err)
 	}
 	return r
@@ -351,26 +353,34 @@ func TestPassGiverTier(t *testing.T) {
 	seedManual(t, db, "tie@x", 2, nil)
 	seedPatron(t, db, "PG", "up@x", 2, 5, false)
 	seedManual(t, db, "up@x", 3, nil)
+	seedManual(t, db, " Mixed@X ", 2, nil)
+	seedManual(t, db, " G2@Webtor.INVALID ", 2, nil)
+	seedPatron(t, db, "PM", "pm@x", 2, 0, false) // linked Patreon account, not paying
+	seedManual(t, db, "PM@X ", 3, nil)
 	man := func(e string) string { return "manual:" + fpHex(t, db, e) }
 	for _, c := range []struct {
-		email, why string
-		want       []giverRow
+		email, pid, why string
+		want            []giverRow
 	}{
-		{"a@x", "patreon Silver", []giverRow{{2, "patreon:P1", false}}},
-		{"G@webtor.invalid", ".invalid: tech, unlimited", []giverRow{{2, "tech:" + fpHex(t, db, "g@webtor.invalid"), true}}},
-		{"old@webtor.invalid", "expired .invalid", nil},
-		{"m@x", "manual Gold gives under manual:", []giverRow{{3, man("m@x"), false}}},
-		{" M@X ", "manual email is case/space-insensitive", []giverRow{{3, man("m@x"), false}}},
-		{"ms@x", "manual Silver", []giverRow{{2, man("ms@x"), false}}},
-		{"mexp@x", "expired manual Gold", nil},
-		{"mb@x", "manual Bronze: a row, canGive refuses it", []giverRow{{1, man("mb@x"), false}}},
-		{"m0@x", "manual tier 0", nil},
-		{"spark@x", "manual sparkling", []giverRow{{6, man("spark@x"), false}}},
-		{"tie@x", "patreon Silver + manual Silver: paid wins the tie", []giverRow{{2, "patreon:PS", false}}},
-		{"up@x", "patreon Silver + manual Gold: higher tier wins", []giverRow{{3, man("up@x"), false}}},
+		{"a@x", "", "patreon Silver", []giverRow{{2, "patreon:P1", false}}},
+		{"G@webtor.invalid", "", ".invalid: tech, unlimited", []giverRow{{2, "tech:" + fpHex(t, db, "g@webtor.invalid"), true}}},
+		{"old@webtor.invalid", "", "expired .invalid", nil},
+		{"m@x", "", "manual Gold gives under manual:", []giverRow{{3, man("m@x"), false}}},
+		{" M@X ", "", "manual email is case/space-insensitive", []giverRow{{3, man("m@x"), false}}},
+		{"ms@x", "", "manual Silver", []giverRow{{2, man("ms@x"), false}}},
+		{"mexp@x", "", "expired manual Gold", nil},
+		{"mb@x", "", "manual Bronze: a row, canGive refuses it", []giverRow{{1, man("mb@x"), false}}},
+		{"m0@x", "", "manual tier 0", nil},
+		{"spark@x", "", "manual sparkling", []giverRow{{6, man("spark@x"), false}}},
+		{"tie@x", "", "patreon Silver + manual Silver: paid wins the tie", []giverRow{{2, "patreon:PS", false}}},
+		{"up@x", "", "patreon Silver + manual Gold: higher tier wins", []giverRow{{3, man("up@x"), false}}},
+		{"mixed@x", "", "stored email with case and spaces", []giverRow{{2, man("mixed@x"), false}}},
+		{"g2@webtor.invalid", "", "stored .invalid with case and spaces: tech, unlimited", []giverRow{{2, "tech:" + fpHex(t, db, "g2@webtor.invalid"), true}}},
+		{"acct@y", "PM", "manual row on the linked Patreon email", []giverRow{{3, man("pm@x"), false}}},
+		{"acct@y", "", "no Patreon id: no manual row", nil},
 	} {
-		if r := giverTier(t, db, c.email); !reflect.DeepEqual(r, c.want) {
-			t.Errorf("%s (%q): %+v, want %+v", c.why, c.email, r, c.want)
+		if r := giverTier(t, db, c.email, c.pid); !reflect.DeepEqual(r, c.want) {
+			t.Errorf("%s (%q, pid %q): %+v, want %+v", c.why, c.email, c.pid, r, c.want)
 		}
 	}
 }
@@ -399,10 +409,10 @@ func TestPassMigration10Down(t *testing.T) {
 	}
 	check := func(stage string, wantMan []giverRow, wantPayer int) {
 		t.Helper()
-		if r := giverTier(t, db, "m@x"); !reflect.DeepEqual(r, wantMan) {
+		if r := giverTier(t, db, "m@x", ""); !reflect.DeepEqual(r, wantMan) {
 			t.Errorf("%s: manual giver %+v, want %+v", stage, r, wantMan)
 		}
-		if r := giverTier(t, db, "g@webtor.invalid"); len(r) != 1 || r[0] != tech {
+		if r := giverTier(t, db, "g@webtor.invalid", ""); len(r) != 1 || r[0] != tech {
 			t.Errorf("%s: tech giver %+v", stage, r)
 		}
 		if n := payer(man); n != wantPayer {

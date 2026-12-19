@@ -1,7 +1,8 @@
 -- Friends Pass: manual.member holders give too (owner decision 18.12).
 -- A non-.invalid manual row of Silver or higher gives with the payers' monthly
--- limit, counted per row under the key 'manual:<hex pass.fp(email)>'; check 4 at
--- redeem needs that row still active. .invalid rows stay test givers without a
+-- limit, counted per email under the key 'manual:<hex pass.fp(email)>'; check 4 at
+-- redeem needs that row still active. The row is found by the account's email or
+-- by the email of its linked Patreon account, as claims find it (public.claim). .invalid rows stay test givers without a
 -- limit under 'tech:'. pass.paid_tier ("really pays") is unchanged: manual is not
 -- in it. CREATE OR REPLACE keeps the owner and grants set by migration 9.
 
@@ -45,6 +46,8 @@ END $$;
 -- Who may give: a payer, a manual.member holder (limited, 'manual:') or a
 -- technical .invalid manual account (unlimited, 'tech:'). Highest tier wins; on a
 -- tie of tier a paid source wins (rank), so real payers stay in the payer metrics.
+-- A manual row matches the account's email or its linked Patreon email; the key is
+-- the row's own email.
 CREATE OR REPLACE FUNCTION pass.giver_tier(_email text, _patreon_user_id text)
 RETURNS TABLE (tier_id smallint, payer_key text, unlimited boolean) LANGUAGE plpgsql STABLE AS $$
 #variable_conflict use_column
@@ -58,7 +61,9 @@ BEGIN
                lower(btrim(m.email)) LIKE '%.invalid', 1
         FROM manual.member m
         WHERE m.tier_id > 0 AND (m.expire_at IS NULL OR m.expire_at > now())
-          AND lower(btrim(m.email)) = lower(btrim(_email))
+          AND (lower(btrim(m.email)) = lower(btrim(_email))
+               OR lower(btrim(m.email)) IN (SELECT lower(btrim(pm.email)) FROM patreon."member" pm
+                                            WHERE pm.user_id = _patreon_user_id))
     ) s
     ORDER BY s.tier_id DESC, s.rank, s.payer_key LIMIT 1;
 END $$;
