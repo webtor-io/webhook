@@ -105,18 +105,6 @@ func passTierID(ctx context.Context, db orm.DB, name string) (int, error) {
 	return id, errors.Wrap(err, "failed to resolve pass tier")
 }
 
-// passMonthlyLimit: links per UTC month by the giver's tier name. sparkling is a
-// manual-only tier above gold; it gives as gold.
-func passMonthlyLimit(tierName string) int {
-	switch tierName {
-	case "silver":
-		return 3
-	case "gold", "sparkling":
-		return 5
-	}
-	return 0
-}
-
 type passUserRequest struct {
 	UserID        string `json:"user_id"`
 	Email         string `json:"email"`
@@ -202,7 +190,7 @@ func (s *Pass) handleGiver(w http.ResponseWriter, r *http.Request) {
 		active = g.canGive(passTier)
 		where, args = "l.giver_payer_key = ? OR l.giver_user_id = ?", []any{g.PayerKey, req.UserID}
 		if active {
-			resp.Limit = passMonthlyLimit(g.Name)
+			resp.Limit = g.Limit
 		}
 		resp.Used, err = passUsed(ctx, s.db, g.PayerKey)
 		if err != nil {
@@ -228,12 +216,12 @@ func (s *Pass) handleGiver(w http.ResponseWriter, r *http.Request) {
 type passGiver struct {
 	TierID   int
 	PayerKey string
-	Name     string
+	Limit    int // public.tier.pass_links_per_month: links per UTC month; 0 = cannot give
 }
 
 // canGive: the payer's tier reaches the pass tier and has a monthly allowance; .invalid test givers too.
 func (g *passGiver) canGive(passTier int) bool {
-	return g.TierID >= passTier && passMonthlyLimit(g.Name) > 0
+	return g.TierID >= passTier && g.Limit > 0
 }
 
 // passGiverRow returns the giver (a payer or a manual holder) behind the email / Patreon id, or nil.
@@ -242,7 +230,7 @@ func passGiverRow(ctx context.Context, db orm.DB, email, patreonID string) (*pas
 	// ponytail: giver_tier's unlimited column is dead (test givers have their tier's limit) but kept,
 	// so an image rollback restores the old rule alone; it goes with the next migration that replaces pass.giver_tier.
 	_, err := db.QueryContext(ctx, &g, `
-		SELECT g.tier_id, g.payer_key, COALESCE(t.name, '') AS name
+		SELECT g.tier_id, g.payer_key, COALESCE(t.pass_links_per_month, 0) AS "limit"
 		FROM pass.giver_tier(?, NULLIF(?, '')) g
 		LEFT JOIN tier t ON t.tier_id = g.tier_id`, email, patreonID)
 	if err != nil || len(g) == 0 {
@@ -362,7 +350,7 @@ func (s *Pass) handleLink(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if used >= passMonthlyLimit(g.Name) {
+		if used >= g.Limit {
 			return passRefusal("limit")
 		}
 		res, err := tx.ExecContext(ctx, `

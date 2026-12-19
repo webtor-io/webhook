@@ -100,8 +100,11 @@ membership on the gift tier. Called by web-ui only.
 
 Who may give: whoever holds now — through Patreon, crypto or a row in
 `manual.member` — a tier not below `PASS_TIER` (silver at launch) that has a
-monthly limit (silver 3, gold 5, sparkling 5). Sparkling is a manual-only tier above gold; it gives as
-gold. The limit counts links per UTC calendar month under the payer key the
+monthly limit. The limit is the column `public.tier.pass_links_per_month`
+(migration 12, which seeds silver, gold and sparkling; every other tier gets 0
+= cannot give). `public.tier` is managed by hand, so a new tier gets its number
+by an `UPDATE`; the change applies to the next request, links already given
+stay. The limit counts links per UTC calendar month under the payer key the
 link is stored under: `patreon:<user_id>`, `email:<hex fp>` (crypto, or a
 patron without a Patreon id), `manual:<hex fp>` — the `manual.member` rows of
 one email (the account's email or its linked Patreon email) — and
@@ -145,6 +148,7 @@ settings never alters links already given.
 Never run `migrate down` past 9 in production: `9_pass.tx.down.sql` drops schema `pass` — every link, every active pass and the one-gift-per-email history. Roll back by image (the schema stays) and stop gifts with the web-ui flag `FRIENDS_PASS` (active passes run out their term).
 Down of 10 (`10_pass_manual_givers`) is safe — it only restores 9's functions — but links under `manual:` keys then fail check 4 (`giver_not_paying`) until it is up again.
 `pass.giver_tier` still returns the column `unlimited`; this code no longer reads it, so rolling the image back alone makes `.invalid` givers unlimited again. The column goes with the next migration that replaces `pass.giver_tier`.
+Rolling the image back to before migration 12 is safe: the old code has the limits in Go and ignores `public.tier.pass_links_per_month`; the down migration is not needed for it. Edits to the column have no effect until the image is back on 12.
 
 A refusal is HTTP 200 `{"ok":false,"reason":"<code>"}`. Codes: `not_paying`,
 `limit` (link creation); `not_found`, `expired`, `used`, `giver_not_paying`,

@@ -52,7 +52,7 @@ func TestNewPassConfig(t *testing.T) {
 
 // passTestDB gives a database with the hand-made tables (patreon.member,
 // billing, manual, tier) in a minimal shape, stub claims functions, and the
-// real migrations 9 and 10 applied. Real claim rules live in the helmfile repo's
+// real migrations 9, 10 and 12 applied. Real claim rules live in the helmfile repo's
 // manual DDL; the tests check what the migrations do with the sources.
 func passTestDB(t *testing.T) *pg.DB {
 	t.Helper()
@@ -92,6 +92,7 @@ func migrate(t *testing.T, db *pg.DB) {
 	t.Helper()
 	applySQL(t, db, "9_pass.tx.up.sql")
 	applySQL(t, db, "10_pass_manual_givers.tx.up.sql")
+	applySQL(t, db, "12_tier_pass_links.tx.up.sql")
 }
 
 func applySQL(t *testing.T, db *pg.DB, file string) {
@@ -384,11 +385,64 @@ func TestPassGiverTier(t *testing.T) {
 	}
 }
 
-func TestPassMonthlyLimit(t *testing.T) {
-	for tier, want := range map[string]int{"silver": 3, "gold": 5, "sparkling": 5, "bronze": 0, "free": 0, "diamond": 0, "": 0} {
-		if got := passMonthlyLimit(tier); got != want {
-			t.Errorf("%q: %d, want %d", tier, got, want)
-		}
+// tierLimits reads public.tier.pass_links_per_month by tier name.
+func tierLimits(t *testing.T, db *pg.DB) map[string]int {
+	t.Helper()
+	var rows []struct {
+		Name  string
+		Limit int
+	}
+	if _, err := db.Query(&rows, `SELECT name, pass_links_per_month AS "limit" FROM public.tier`); err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]int{}
+	for _, r := range rows {
+		m[r.Name] = r.Limit
+	}
+	return m
+}
+
+// The monthly limit is the giver tier's public.tier.pass_links_per_month (migration 12).
+func TestPassLimitFromTier(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	if got, want := tierLimits(t, db), map[string]int{"free": 0, "bronze": 0, "silver": 3, "gold": 5, "sparkling": 5}; !reflect.DeepEqual(got, want) {
+		t.Errorf("seeded %v, want %v", got, want)
+	}
+	if _, err := db.Exec(`UPDATE public.tier SET pass_links_per_month = -1 WHERE name = 'gold'`); err == nil {
+		t.Error("a negative limit was accepted")
+	}
+	if _, err := db.Exec(`UPDATE public.tier SET pass_links_per_month = 2 WHERE name = 'gold'`); err != nil {
+		t.Fatal(err)
+	}
+	seedPatron(t, db, "P3", "gold@x", 3, 15, false)
+	if got := giver(t, p, "u3", "gold@x", ""); got.State != "active" || got.Limit != 2 {
+		t.Errorf("gold at 2: %+v", got)
+	}
+	mustLink(t, p, "u3", "gold@x")
+	mustLink(t, p, "u3", "gold@x")
+	wantRefusal(t, p, "u3", "gold@x", "limit")
+	// 0 = the tier cannot give, even above the pass tier
+	if _, err := db.Exec(`UPDATE public.tier SET pass_links_per_month = 0 WHERE name = 'gold'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := giver(t, p, "u3", "gold@x", ""); got.State != "paused" || got.Limit != 0 {
+		t.Errorf("gold at 0: %+v", got)
+	}
+	wantRefusal(t, p, "u3", "gold@x", "not_paying")
+}
+
+// Down of 12 drops the column; up again seeds it again.
+func TestPassMigration12Down(t *testing.T) {
+	db := passTestDB(t)
+	applySQL(t, db, "12_tier_pass_links.tx.down.sql")
+	var n int
+	if _, err := db.QueryOne(pg.Scan(&n), `SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'tier' AND column_name = 'pass_links_per_month'`); err != nil || n != 0 {
+		t.Fatalf("after down: n=%d err=%v", n, err)
+	}
+	applySQL(t, db, "12_tier_pass_links.tx.up.sql")
+	if got := tierLimits(t, db); got["silver"] != 3 || got["gold"] != 5 {
+		t.Errorf("up again: %v", got)
 	}
 }
 
