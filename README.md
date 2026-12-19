@@ -135,7 +135,7 @@ Settings:
 The tier and term are stored on the link when it is created, so changing the
 settings never alters links already given.
 
-Never run `migrate down` past 9 in production: `9_pass.tx.down.sql` drops schema `pass` — every link, every active pass and the one-gift-per-email history. Roll back by image (the schema stays) and stop gifts with the kill switch.
+Never run `migrate down` past 9 in production: `9_pass.tx.down.sql` drops schema `pass` — every link, every active pass and the one-gift-per-email history. Roll back by image (the schema stays) and stop gifts with the web-ui flag `FRIENDS_PASS` (active passes run out their term).
 Down of 10 (`10_pass_manual_givers`) is safe — it only restores 9's functions — but links under `manual:` keys then fail check 4 (`giver_not_paying`) until it is up again.
 
 A refusal is HTTP 200 `{"ok":false,"reason":"<code>"}`. Codes: `not_paying`,
@@ -146,12 +146,6 @@ A refusal is HTTP 200 `{"ok":false,"reason":"<code>"}`. Codes: `not_paying`,
 State lives in schema `pass`: table `pass.link` and helper functions, among
 them `pass.fp(text)` — the email fingerprint, defined only there (claims-provider
 calls it too).
-
-Kill switch (irreversible — revoked links cannot be restored):
-
-```sql
-UPDATE pass.link SET revoked_at = now() WHERE revoked_at IS NULL;
-```
 
 Before the rollout, create the index on `patreon.message` for the by-email
 history lookup by hand (it is not a migration; see the helmfile change).
