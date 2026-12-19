@@ -1,11 +1,13 @@
 package services
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -443,6 +445,41 @@ func TestPassMigration12Down(t *testing.T) {
 	applySQL(t, db, "12_tier_pass_links.tx.up.sql")
 	if got := tierLimits(t, db); got["silver"] != 3 || got["gold"] != 5 {
 		t.Errorf("up again: %v", got)
+	}
+}
+
+// Migration 12 alters public.tier, which every claims query reads: while its
+// ALTER waits for a lock, every later reader of tier queues behind it. So it
+// gives up after a few seconds (lock_not_available, 55P03) instead of waiting;
+// the transaction rolls back, the new pod fails to start and the old ones keep serving.
+func TestPassMigration12LockTimeout(t *testing.T) {
+	db := passTestDB(t)
+	applySQL(t, db, "12_tier_pass_links.tx.down.sql")
+	holder, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback() }()
+	if _, err := holder.Exec(`LOCK TABLE public.tier IN ACCESS SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile("../migrations/12_tier_pass_links.tx.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	start := time.Now()
+	err = db.RunInTransaction(ctx, func(tx *pg.Tx) error {
+		_, err := tx.ExecContext(ctx, string(b))
+		return err
+	})
+	var pe pg.Error
+	if !errors.As(err, &pe) || pe.Field('C') != "55P03" {
+		t.Fatalf("migration 12 under a held lock: err=%v after %s, want lock_not_available (55P03)", err, time.Since(start).Round(time.Second))
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("migration 12 gave up after %s, want a few seconds", d.Round(time.Second))
 	}
 }
 

@@ -2,6 +2,10 @@
 -- 0 = the tier cannot give. public.tier is managed by hand, so a new tier
 -- gets its number by an UPDATE. No migration creates tier: on a database
 -- without it (local dev) this is skipped, as in migration 7.
+-- Every claims query reads tier, and while this ALTER waits for its lock every
+-- later reader queues behind it: give up after 3 s instead. The migration's
+-- transaction rolls back, the new pod fails to start, the old ones keep serving.
+SET LOCAL lock_timeout = '3s';
 DO $$
 BEGIN
     IF to_regclass('public.tier') IS NOT NULL THEN
