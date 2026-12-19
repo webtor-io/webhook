@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nats-io/nats.go"
+	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	cs "github.com/webtor-io/common-services"
 )
@@ -79,4 +81,18 @@ func publishUserUpdated(nats *cs.NATS, msg UserUpdated) {
 		return
 	}
 	msg.logFields().WithField("event", msg.Event).Info("published to nats")
+}
+
+// publishUserUpdatedJS publishes user.updated through JetStream and returns
+// only after the stream common (subjects user.*) confirmed it: a caller that
+// records the event as sent (expire-members) must not do so on a lost message.
+func publishUserUpdatedJS(js nats.JetStreamContext, msg UserUpdated) error {
+	b, err := json.Marshal(msg)
+	if err != nil {
+		return errors.Wrap(err, "failed to marshal user.updated")
+	}
+	if _, err := js.Publish("user.updated", b, nats.ExpectStream("common")); err != nil {
+		return errors.Wrap(err, "failed to publish user.updated to JetStream")
+	}
+	return nil
 }

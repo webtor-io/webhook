@@ -25,6 +25,21 @@ memberships.
    `billing.member` and publishes `user.updated` to NATS. Empty
    `NOWPAYMENTS_IPN_SECRET` disables processing (503).
 
+`expire-members` (CronJob, every 5 minutes) announces the ends no webhook
+reports: a redeemed Friends Pass whose term is over or that was revoked
+(`pass.ended`, carrying the recipient's `user_id`, no email) and an ended
+`billing.member` period (`billing.expired`, with the email), both on
+`user.updated`. A row qualifies 2 minutes after its end, so the claims caches
+(claims-provider and web-ui, 60 s each) no longer hold the old tier. Events go
+through JetStream (stream `common`), and a row is marked
+(`pass.link.end_announced_at`, `billing.member.end_announced_for`) only after
+the stream acknowledged its event; a crypto renewal moves `expire_at`, and the
+new end is announced again. Without NATS (`NATS_SERVICE_HOST`), or when an
+event is not acknowledged, the command exits with an error and leaves the rest
+unmarked for the next run. Enable the CronJob only once web-ui handles
+`user.updated` by `user_id`: an older consumer drops events without an email,
+while their rows are already marked.
+
 ## Invoice API (cluster-internal, consumed by web-ui)
 
 Provider-agnostic prepaid-membership purchases; the provider is selected per

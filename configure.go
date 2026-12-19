@@ -9,5 +9,6 @@ func configure(app *cli.App) {
 	pgMigrationCmd := cs.MakePGMigrationCMD()
 	serveCmd := makeServeCMD()
 	refreshCmd := makeRefreshMembersCMD()
-	app.Commands = []cli.Command{serveCmd, pgMigrationCmd, refreshCmd}
+	expireCmd := makeExpireMembersCMD()
+	app.Commands = []cli.Command{serveCmd, pgMigrationCmd, refreshCmd, expireCmd}
 }
