@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -181,13 +182,16 @@ func TestPassRedeemRefusals(t *testing.T) {
 	}
 	wantRedeemRefusal(t, p, redeemReq(l.Code, "u2", "g4@x"), "giver_not_paying")
 
-	// check 5: self
+	// check 5: self — the giver's accounts are old, and self comes before not_new (check 6)
 	l = mustLink(t, p, "u1", "a@x")
-	wantRedeemRefusal(t, p, redeemReq(l.Code, "u1", "other@x"), "self")
-	wantRedeemRefusal(t, p, redeemReq(l.Code, "u9", "A@x"), "self")
-	r := redeemReq(l.Code, "u9", "z@x")
-	r.PatreonUserID = "P1"
-	wantRedeemRefusal(t, p, r, "self")
+	for _, r := range []passRedeemRequest{
+		redeemReq(l.Code, "u1", "other@x"),
+		redeemReq(l.Code, "u9", "A@x"),
+		{Code: l.Code, UserID: "u9", Email: "z@x", PatreonUserID: "P1"},
+	} {
+		r.AccountFirstSeenAt = time.Now().Add(-30 * 24 * time.Hour)
+		wantRedeemRefusal(t, p, r, "self")
+	}
 	notRedeemed(l.Code)
 
 	// unresolvable tier of the link: 503, not redeemed
@@ -430,14 +434,17 @@ func TestPassPeekRefusal(t *testing.T) {
 	}
 	code := fresh()
 	want("a new visitor", visitor(code, "u5", "new@x"), "")
-	// 5
-	want("the giver's account", visitor(code, "u1", "other@x"), "self")
-	want("the giver's payer by email", visitor(code, "u9", " A@x"), "self")
-	r := visitor(code, "u9", "z@x")
-	r.PatreonUserID = "P1"
-	want("the giver's payer by Patreon id", r, "self")
+	// 5: the giver's accounts are old, and self comes before not_new (check 6)
+	giverVisitor := func(uid, email, pid string) passPeekRequest {
+		r := visitor(code, uid, email)
+		r.PatreonUserID, r.AccountFirstSeenAt = pid, old
+		return r
+	}
+	want("the giver's account", giverVisitor("u1", "other@x", ""), "self")
+	want("the giver's payer by email", giverVisitor("u9", " A@x", ""), "self")
+	want("the giver's payer by Patreon id", giverVisitor("u9", "z@x", "P1"), "self")
 	// 6
-	r = visitor(code, "u5", "new@x")
+	r := visitor(code, "u5", "new@x")
 	r.AccountFirstSeenAt = old
 	want("not new", r, "not_new")
 	// 7
@@ -490,6 +497,26 @@ func TestPassPeekRefusal(t *testing.T) {
 	want("giver not paying, third party", visitor(c2, "u5", "new@x"), "")
 	want("giver not paying, the giver", visitor(c2, "u2", "b@x"), "self")
 	wantRedeemRefusal(t, p, redeemReq(c2, "u5", "new@x"), "giver_not_paying")
+	wantRedeemRefusal(t, p, redeemReq(c2, "u2", "b@x"), "giver_not_paying") // redeem: check 4 before 5
+}
+
+// A failed refusal query is a 500 from peek, never a refusal: recipientRefusal gives a code only without an error.
+func TestPassPeekRefusalDBError(t *testing.T) {
+	p, db, _ := newTestPass(t, testPassCfg)
+	seedPatron(t, db, "P1", "a@x", 2, 5, false)
+	_, code := insertLink(t, db, "patreon:P1", "u1", time.Now())
+	// check 7 reads pass.link.recipient_fp; passTestDB rebuilds schema pass for every test
+	if _, err := db.Exec(`ALTER TABLE pass.link RENAME COLUMN recipient_fp TO recipient_fp_x`); err != nil {
+		t.Fatal(err)
+	}
+	req := passPeekRequest{Code: code, UserID: "u5", Email: "new@x", AccountFirstSeenAt: time.Now()}
+	if st, _, _, raw := peekAs(t, p, req); st != 500 {
+		t.Errorf("peek: %d %s, want 500", st, raw)
+	}
+	row := passRedeemRow{GiverUserID: "u1", GiverPayerKey: "patreon:P1", PassTierID: 2, CreatedAt: time.Now()}
+	if got, err := recipientRefusal(context.Background(), db, row, passRedeemRequest(req)); err == nil || got != "" {
+		t.Errorf("recipientRefusal = %q, %v; want \"\" and an error", got, err)
+	}
 }
 
 func TestPassRedeemSameEmailRace(t *testing.T) {

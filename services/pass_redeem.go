@@ -52,9 +52,14 @@ type passRedeemRow struct {
 
 const passNewPersonWindow = 7 * 24 * time.Hour
 
-// recipientRefusal runs checks 5–9 in order; "" = passed. Shared by redeem (after check 4) and
-// peek (never check 4: peek must not reveal whether the giver still pays).
-func recipientRefusal(ctx context.Context, db orm.DB, l passRedeemRow, req passRedeemRequest) (string, error) {
+// recipientRefusal runs checks 5–9 in order; "" = passed, and always "" with an error.
+// Shared by redeem (after check 4) and peek (never check 4: peek must not reveal whether the giver still pays).
+func recipientRefusal(ctx context.Context, db orm.DB, l passRedeemRow, req passRedeemRequest) (code string, err error) {
+	defer func() { // checks 7–9 below return their code together with a query error
+		if err != nil {
+			code = ""
+		}
+	}()
 	// 5: the giver's own account or payer
 	if req.UserID == l.GiverUserID {
 		return "self", nil

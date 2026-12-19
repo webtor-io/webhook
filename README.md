@@ -149,6 +149,7 @@ Never run `migrate down` past 9 in production: `9_pass.tx.down.sql` drops schema
 Down of 10 (`10_pass_manual_givers`) is safe — it only restores 9's functions — but links under `manual:` keys then fail check 4 (`giver_not_paying`) until it is up again.
 `pass.giver_tier` still returns the column `unlimited`; this code no longer reads it, so rolling the image back alone makes `.invalid` givers unlimited again. The column goes with the next migration that replaces `pass.giver_tier`.
 Rolling the image back to before migration 12 is safe: the old code has the limits in Go and ignores `public.tier.pass_links_per_month`; the down migration is not needed for it. Edits to the column have no effect until the image is back on 12.
+Down of 12 under this image breaks giving: `POST /pass/giver` and `PUT /pass/link` answer 500 (no column) until it is up again, so run it only with the image rolled back. The same holds for a local database whose `tier` was created after the migrations ran (the up skips it).
 
 A refusal is HTTP 200 `{"ok":false,"reason":"<code>"}`. Codes: `not_paying`,
 `limit` (link creation); `not_found`, `expired`, `used`, `giver_not_paying`,
