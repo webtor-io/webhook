@@ -124,7 +124,8 @@ its givers are not payers; `tech:` is excluded everywhere.
   visitor with by checks 5–9 (`self`, `not_new`, `already_received`,
   `patreon_history`, `has_tier`), through the same code as redeem. Absent when
   none applies or a field is missing. Never `giver_not_paying`: peek does not
-  reveal whether the giver still pays. Advisory — redeem checks everything again.
+  reveal whether the giver still pays. Advisory — redeem checks everything again;
+  if the checks fail on a DB error, peek answers without `refusal` (logged).
 - `POST /pass/redeem` — activate a link for a user
 - `POST /pass/ending` — every redeemed, unrevoked pass whose `pass_expires_at` falls in `[from, to)`: `recipient_user_id`, `pass_expires_at`, `tier_name`
 

@@ -465,11 +465,9 @@ func (s *Pass) handlePeek(w http.ResponseWriter, r *http.Request) {
 	}
 	if l.State == "active" && req.UserID != "" && req.Email != "" && !req.AccountFirstSeenAt.IsZero() {
 		row := passRedeemRow{GiverUserID: l.GiverUserID, GiverPayerKey: l.GiverPayerKey, PassTierID: l.TierID, CreatedAt: l.CreatedAt}
-		resp.Refusal, err = recipientRefusal(r.Context(), s.db, row, passRedeemRequest(req))
-		if err != nil {
-			log.WithError(err).Error("pass peek: refusal")
-			w.WriteHeader(http.StatusInternalServerError)
-			return
+		// Advisory: redeem checks again. A failed check drops the refusal, not the page.
+		if resp.Refusal, err = recipientRefusal(r.Context(), s.db, row, passRedeemRequest(req)); err != nil {
+			log.WithError(err).Warn("pass peek: visitor checks failed, answering without a refusal")
 		}
 	}
 	writeJSON(w, resp)

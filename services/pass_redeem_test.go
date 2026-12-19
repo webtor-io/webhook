@@ -501,6 +501,7 @@ func TestPassPeekRefusal(t *testing.T) {
 }
 
 // A failed refusal query is a 500 from peek, never a refusal: recipientRefusal gives a code only without an error.
+// A DB error in the visitor checks drops the refusal, never the page.
 func TestPassPeekRefusalDBError(t *testing.T) {
 	p, db, _ := newTestPass(t, testPassCfg)
 	seedPatron(t, db, "P1", "a@x", 2, 5, false)
@@ -510,8 +511,10 @@ func TestPassPeekRefusalDBError(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := passPeekRequest{Code: code, UserID: "u5", Email: "new@x", AccountFirstSeenAt: time.Now()}
-	if st, _, _, raw := peekAs(t, p, req); st != 500 {
-		t.Errorf("peek: %d %s, want 500", st, raw)
+	// The refusal is advisory: redeem checks again. A failed check is no reason to
+	// turn the page into "unavailable", so peek answers as if no visitor were given.
+	if st, _, _, raw := peekAs(t, p, req); st != 200 || strings.Contains(raw, "refusal") || !strings.Contains(raw, `"state":"active"`) {
+		t.Errorf("peek: %d %s, want 200, state active, no refusal", st, raw)
 	}
 	row := passRedeemRow{GiverUserID: "u1", GiverPayerKey: "patreon:P1", PassTierID: 2, CreatedAt: time.Now()}
 	if got, err := recipientRefusal(context.Background(), db, row, passRedeemRequest(req)); err == nil || got != "" {
