@@ -6,6 +6,7 @@ import (
 
 	"github.com/go-pg/pg/v10"
 	"github.com/pkg/errors"
+	cs "github.com/webtor-io/common-services"
 )
 
 // expireMembers announces every ended Friends Pass gift (term over or revoked)
@@ -58,4 +59,21 @@ func expireMembers(ctx context.Context, db *pg.DB, publish func(UserUpdated) err
 		crypto++
 	}
 	return passes, crypto, nil
+}
+
+// ExpireMembers runs expireMembers over JetStream. It needs NATS before it
+// reads anything: without a confirmed publish no end may be marked.
+func ExpireMembers(ctx context.Context, db *pg.DB, n *cs.NATS) (passes, crypto int, err error) {
+	if n == nil {
+		return 0, 0, errors.New("NATS is not configured (NATS_SERVICE_HOST): expire-members marks an end only after JetStream confirms its event")
+	}
+	nc := n.Get()
+	if nc == nil {
+		return 0, 0, errors.New("failed to connect to NATS")
+	}
+	js, err := nc.JetStream()
+	if err != nil {
+		return 0, 0, errors.Wrap(err, "failed to get JetStream")
+	}
+	return expireMembers(ctx, db, func(m UserUpdated) error { return publishUserUpdatedJS(js, m) })
 }

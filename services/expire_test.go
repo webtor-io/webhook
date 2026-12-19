@@ -3,7 +3,9 @@ package services
 import (
 	"context"
 	"errors"
+	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -248,4 +250,56 @@ func TestExpireMembersRenewalDuringRunIsNotSwallowed(t *testing.T) {
 	if at := announcedFor(t, db, "a@example.com"); at != nil {
 		t.Errorf("the old end's mark landed on the renewed period: %v", at)
 	}
+}
+
+func TestExpireMembersWithoutNATSFails(t *testing.T) {
+	db := passTestDB(t)
+	applySQL(t, db, "13_member_end_announced.tx.up.sql")
+	redeemed(t, db, "u-1", time.Now().Add(-5*time.Minute), nil)
+	seedCrypto(t, db, "a@example.com", 2, time.Now().Add(-5*time.Minute), "")
+
+	if _, _, err := ExpireMembers(ctx, db, nil); err == nil || !strings.Contains(err.Error(), "NATS") {
+		t.Errorf("err %v, want one naming NATS", err)
+	}
+	if a := announcedLinks(t, db); len(a) != 0 {
+		t.Errorf("links marked without NATS: %v", a)
+	}
+	if at := announcedFor(t, db, "a@example.com"); at != nil {
+		t.Errorf("crypto marked without NATS: %v", at)
+	}
+}
+
+// Every claims query reads billing.member: migration 13 gives up on a held lock
+// instead of queueing those reads behind its ALTER (as migration 12 on tier).
+func TestExpireMigration13LockTimeout(t *testing.T) {
+	db := passTestDB(t)
+	underLock := func(file string) {
+		t.Helper()
+		holder, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = holder.Rollback() }()
+		if _, err := holder.Exec(`LOCK TABLE billing.member IN ACCESS SHARE MODE`); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile("../migrations/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		start := time.Now()
+		err = db.RunInTransaction(tctx, func(tx *pg.Tx) error {
+			_, err := tx.ExecContext(tctx, string(b))
+			return err
+		})
+		var pe pg.Error
+		if !errors.As(err, &pe) || pe.Field('C') != "55P03" {
+			t.Fatalf("%s under a held lock: err=%v after %s, want lock_not_available (55P03)", file, err, time.Since(start).Round(time.Second))
+		}
+	}
+	underLock("13_member_end_announced.tx.up.sql")
+	applySQL(t, db, "13_member_end_announced.tx.up.sql")
+	underLock("13_member_end_announced.tx.down.sql")
 }
