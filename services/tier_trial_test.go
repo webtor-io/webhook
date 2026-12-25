@@ -7,8 +7,8 @@ import (
 )
 
 // Migration 14 creates tier_trial empty and without tier (no migration creates
-// that one), a new row is switched off, and the table refuses a zero limit and
-// a second row of a kind.
+// that one), a new row is switched off, and the table refuses a zero limit, a
+// kind of zero and a second row of a kind.
 func TestTierTrialMigration(t *testing.T) {
 	db := testDB(t)
 	if _, err := db.Exec(`DROP TABLE IF EXISTS public.tier, public.tier_trial CASCADE`); err != nil {
@@ -23,7 +23,7 @@ func TestTierTrialMigration(t *testing.T) {
 
 	var enabled bool
 	if _, err := db.QueryOne(pg.Scan(&enabled), `INSERT INTO public.tier_trial (tier_id, kind, resources, days)
-		VALUES (0, 'vault', 1, 1) RETURNING enabled`); err != nil {
+		VALUES (0, 1, 1, 1) RETURNING enabled`); err != nil {
 		t.Fatal(err)
 	}
 	if enabled {
@@ -31,11 +31,12 @@ func TestTierTrialMigration(t *testing.T) {
 	}
 
 	for _, c := range []struct{ constraint, values string }{
-		{"tier_trial_resources_check", `(0, 'film', 0, 1, 1, 1)`},
-		{"tier_trial_days_check", `(0, 'film', 1, 0, 1, 1)`},
-		{"tier_trial_max_gb_check", `(0, 'film', 1, 1, 0, 1)`},
-		{"tier_trial_rate_check", `(0, 'film', 1, 1, 1, 0)`},
-		{"tier_trial_pk", `(0, 'vault', 1, 1, 1, 1)`},
+		{"tier_trial_resources_check", `(0, 2, 0, 1, 1, 1)`},
+		{"tier_trial_days_check", `(0, 2, 1, 0, 1, 1)`},
+		{"tier_trial_max_gb_check", `(0, 2, 1, 1, 0, 1)`},
+		{"tier_trial_rate_check", `(0, 2, 1, 1, 1, 0)`},
+		{"tier_trial_kind_check", `(0, 0, 1, 1, 1, 1)`},
+		{"tier_trial_pk", `(0, 1, 1, 1, 1, 1)`},
 	} {
 		_, err := db.Exec(`INSERT INTO public.tier_trial (tier_id, kind, resources, days, max_gb, rate) VALUES ` + c.values)
 		pgErr, ok := err.(pg.Error)

@@ -116,7 +116,9 @@ What an account of a tier may try free, one row per (`tier_id`, `kind`)
 `price.trial_days`. claims-provider reads the rows of the tier it answers with
 and web-ui gets them with the claims, so `GET /prices` does not list them.
 
-- `kind` — the paid feature: `vault`, `film` or `stremio`
+- `kind` — the paid feature: `1` vault, `2` film, `3` stremio. The numbers are
+  claims-provider's enum `TrialKind`, which is where a new one is added; `\d+`
+  lists them
 - `enabled` — `false` (the default) stops new tries only; a started one runs
   out its term
 - `resources` — how many tries an account has
@@ -131,7 +133,7 @@ a tier without rows offers nothing. Add a row switched off, check it, then
 switch it on:
 
 ```sql
-UPDATE public.tier_trial SET enabled = true WHERE tier_id = <id> AND kind = '<kind>';
+UPDATE public.tier_trial SET enabled = true WHERE tier_id = <id> AND kind = <number>;
 ```
 
 Any edit, switching off included, takes up to two minutes to reach the site:
