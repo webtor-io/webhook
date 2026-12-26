@@ -18,7 +18,8 @@ memberships.
    after the swap. Older builds only know the view: once it is a table, swap
    back before rolling the service or `refresh-members` below this change. Tests that need Postgres run when `WEBHOOK_TEST_PG` names a
    disposable database (`postgres://…/<name>_test`); they drop its schemas
-   `patreon`, `billing`, `manual`, `pass` and the table `public.tier`.
+   `patreon`, `billing`, `manual`, `pass` and the tables `public.tier` and
+   `public.tier_trial`.
 2. NOWPayments — `POST /nowpayments` IPN (HMAC-SHA512 over the key-sorted
    JSON body, `x-nowpayments-sig` header). Raw callbacks stored in
    `nowpayments.message`; on `finished` the payment grants/extends
@@ -107,6 +108,39 @@ the other webtor services) — the ingress path whitelist, which covers only the
 receivers above, is the only thing keeping them off the internet. Never widen
 it back to `/`, and never add `/pass` to the ingress.
 Empty `NOWPAYMENTS_API_KEY` disables invoice creation at the provider.
+
+### Trial terms (`public.tier_trial`)
+
+What an account of a tier may try free, one row per (`tier_id`, `kind`)
+(migration 14). Not the membership's free trial: that one is
+`price.trial_days`. claims-provider reads the rows of the tier it answers with
+and web-ui gets them with the claims, so `GET /prices` does not list them.
+
+- `kind` — the paid feature: `1` vault, `2` film, `3` stremio. The numbers are
+  claims-provider's enum `TrialKind`, which is where a new one is added; `\d+`
+  lists them
+- `enabled` — `false` (the default) stops new tries only; a started one runs
+  out its term
+- `resources` — how many tries an account has
+- `days` — how long each lasts
+- `max_gb` — the largest torrent; `NULL` = none set, and a kind that needs one
+  (`vault`) is then not offered
+- `rate` — Mbit/s; `NULL` = the speed is not changed (not "unlimited", as in
+  `tier`)
+
+The table is managed by hand, like `price`: the migration leaves it empty, and
+a tier without rows offers nothing. Add a row switched off, check it, then
+switch it on:
+
+```sql
+UPDATE public.tier_trial SET enabled = true WHERE tier_id = <id> AND kind = <number>;
+```
+
+Any edit, switching off included, takes up to two minutes to reach the site:
+claims-provider and web-ui cache for 60 s each. The table has no key to `tier`
+(no migration creates that one), so a wrong `tier_id` is not refused, it just
+matches no one. To stop the offers set `enabled = false`; do not run the down
+migration under a claims-provider that reads the table.
 
 ### Friends Pass API (cluster-internal, no auth)
 
